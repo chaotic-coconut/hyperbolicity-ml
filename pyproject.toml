@@ -8,12 +8,9 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
-    "antropy>=0.2.3",
-    "lightgbm>=4.7.0",
     "matplotlib>=3.11.2",
-    "nolds>=0.6.3",
     "numpy>=2.5.4",
-    "pandas>=3.1.0",
+    "polars[pyarrow]>=2.1.0",
     "scikit-learn>=1.9.1",
     "scipy>=1.18.1",
     "torch>=2.15.0",
@@ -38,5 +35,11 @@ explicit = true
 dev = [
     "marimo>=0.25.2",
     "pytest>=9.2.0",
+    "python-lsp-ruff>=2.3.4",
+    "python-lsp-server>=1.15.0",
     "ruff>=0.17.3",
+    "websockets>=17.4",
 ]
+
+[tool.marimo.display]
+custom_css = ["theme.css"]

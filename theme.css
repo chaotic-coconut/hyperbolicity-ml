@@ -1,0 +1,28 @@
+/* Plain, flat marimo: no drop shadows, small corners, one sans-serif font.
+   Fonts use marimo's public theming variables. The shadow and radius
+   overrides use internal variables: if marimo changes them in an upgrade,
+   the look reverts to default, nothing breaks. */
+
+:root {
+  --marimo-text-font: system-ui, sans-serif;
+  --marimo-heading-font: system-ui, sans-serif;
+  --marimo-monospace-font: "JetBrains Mono", "Fira Mono", monospace;
+}
+
+/* Small corners. Set on body: marimo defines --radius on :root itself. */
+body {
+  --radius: 2px;
+}
+
+/* Remove drop shadows; focus rings are a separate layer and stay visible. */
+* {
+  --tw-shadow: 0 0 #0000 !important;
+}
+
+/* Cells and their editors use fixed corner sizes, not --radius. */
+.marimo-cell,
+.marimo-cell .cm,
+.marimo-cell .cm-editor,
+.marimo-cell .output-area {
+  border-radius: 2px !important;
+}
