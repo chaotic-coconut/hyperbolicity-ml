@@ -1,0 +1,108 @@
+"""Read runs written by henon_data's generator.
+
+A run is a directory under $HENON_DATA with config.toml, points/part-*.parquet
+(one row per orbit) and, if windows were on, windows/part-*.parquet (one row
+per successful orbit, with the z series). Every part carries the same
+key-value metadata: config_toml, git_hash, compiler, build_type,
+regime_names and status_names.
+"""
+
+import os
+import tomllib
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pyarrow.parquet as pq
+
+# Codes of the regime column; load_metadata checks them against the files.
+ESCAPED, REGULAR, CHAOTIC, PSEUDOHYPERBOLIC, HYPERBOLIC = range(5)
+REGIME_NAMES = {
+    0: "escaped",
+    1: "regular",
+    2: "chaotic",
+    3: "pseudohyperbolic",
+    4: "hyperbolic",
+}
+
+KEYS = ["i", "j", "attempt"]  # identify one orbit within a run
+
+
+def data_root() -> Path:
+    return Path(os.environ["HENON_DATA"])
+
+
+def run_dir(run: str | Path) -> Path:
+    """A run name under $HENON_DATA, or a path to a run directory."""
+    return run if isinstance(run, Path) else data_root() / run
+
+
+def list_runs() -> list[str]:
+    return sorted(
+        p.name for p in data_root().iterdir() if (p / "config.toml").is_file()
+    )
+
+
+def load_metadata(run: str | Path) -> dict[str, str]:
+    """The key-value metadata of the run (read from the footer of one points file)."""
+    first = min((run_dir(run) / "points").glob("part-*.parquet"))
+    raw = pq.read_schema(first).metadata
+    meta = {k.decode(): v.decode() for k, v in raw.items() if k != b"ARROW:schema"}
+    stored = {
+        int(code): name
+        for code, name in (item.split(":") for item in meta["regime_names"].split(","))
+    }
+    if stored != REGIME_NAMES:
+        raise ValueError(f"regime codes in {first} differ from this module: {stored}")
+    return meta
+
+
+def load_config(run: str | Path) -> dict:
+    """The run's config as a dict, parsed from the config_toml metadata."""
+    return tomllib.loads(load_metadata(run)["config_toml"])
+
+
+def scan_points(run: str | Path) -> pl.LazyFrame:
+    return pl.scan_parquet(str(run_dir(run) / "points" / "part-*.parquet"))
+
+
+def load_points(run: str | Path, columns: list[str] | None = None) -> pl.DataFrame:
+    """All points of a run, optionally only some columns (about 50 MB for 1e6 rows)."""
+    lf = scan_points(run)
+    return (lf if columns is None else lf.select(columns)).collect()
+
+
+def scan_windows(run: str | Path) -> pl.LazyFrame:
+    return pl.scan_parquet(str(run_dir(run) / "windows" / "part-*.parquet"))
+
+
+def load_windows(run: str | Path, keys: pl.DataFrame) -> pl.DataFrame:
+    """The windows of the orbits listed in keys (columns i, j, attempt).
+
+    One streaming pass over all parts, so memory holds only the selected rows,
+    never the whole windows table. Row order is not keys' order: join on KEYS.
+    """
+    return (
+        scan_windows(run)
+        .join(keys.select(KEYS).unique().lazy(), on=KEYS, how="semi")
+        .collect(engine="streaming")
+    )
+
+
+def series_array(windows: pl.DataFrame) -> np.ndarray:
+    """The series column as a 2D float32 array, one row per window.
+
+    The array is a read-only view of the polars data (no copy). Call .copy()
+    before modifying it in place.
+    """
+    return windows["series"].to_numpy()
+
+
+def block_id(config: dict, size: int) -> pl.Expr:
+    """Spatial block of each pixel: size x size squares, numbered row by row.
+
+    Use it as a group for train/test splits, so neighbouring pixels (near-copies
+    of the same attractor) never end up on both sides.
+    """
+    per_row = -(-config["grid"]["x"]["n"] // size)  # ceil(nx / size)
+    return (pl.col("i") // size + per_row * (pl.col("j") // size)).alias("block")

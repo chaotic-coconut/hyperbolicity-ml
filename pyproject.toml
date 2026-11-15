@@ -10,6 +10,7 @@ requires-python = ">=3.14"
 dependencies = [
     "matplotlib>=3.11.2",
     "numpy>=2.5.4",
+    "plotly>=7.1.0",
     "polars[pyarrow]>=2.1.0",
     "scikit-learn>=1.9.1",
     "scipy>=1.18.1",
@@ -40,6 +41,9 @@ dev = [
     "ruff>=0.17.3",
     "websockets>=17.4",
 ]
+
+[tool.marimo.runtime]
+auto_reload = "lazy"
 
 [tool.marimo.display]
 custom_css = ["theme.css"]
