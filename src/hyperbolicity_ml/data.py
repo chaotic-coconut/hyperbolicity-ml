@@ -70,10 +70,22 @@ def load_config(run: str | Path) -> dict:
 
 
 def feature_cache_key(
-    metadata: dict[str, str], keys: pl.DataFrame, features_version: int
+    run: str | Path, keys: pl.DataFrame, features_version: int
 ) -> str:
-    """Hash the run metadata, the selected orbit keys and the feature version."""
-    header = json.dumps([metadata["config_toml"], metadata["git_hash"], features_version])
+    """Hash the run metadata, its window files, the selected orbit keys and the feature version.
+
+    The size and modification time of each window file change when the run is written
+    again. A build with uncommitted changes keeps its git hash ("abc1234-dirty"), so the
+    metadata alone cannot show that the windows changed.
+    """
+    metadata = load_metadata(run)
+    stamps = []
+    for path in sorted((run_dir(run) / "windows").glob("part-*.parquet")):
+        stat = path.stat()
+        stamps.append((path.name, stat.st_size, stat.st_mtime_ns))
+    header = json.dumps(
+        [metadata["config_toml"], metadata["git_hash"], features_version, stamps]
+    )
     digest = blake2b(header.encode(), digest_size=8)
     digest.update(keys.select(KEYS).unique().sort(KEYS).write_csv().encode())
     return digest.hexdigest()

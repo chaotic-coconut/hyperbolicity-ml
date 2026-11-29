@@ -143,14 +143,17 @@ def _(colour_by, config, data, gx, gy, horizon, np, pl, point, points, statistic
     grid[pixels["j"].to_numpy(), pixels["i"].to_numpy()] = np.where(
         np.isfinite(_colours), _colours, np.nan
     )
+    # True where the run has a row. A NaN pixel with a row matches no class.
+    computed = np.zeros(grid.shape, dtype=bool)
+    computed[pixels["j"].to_numpy(), pixels["i"].to_numpy()] = True
     dx = (gx["max"] - gx["min"]) / (gx["n"] - 1)  # pixel size along x
     dy = (gy["max"] - gy["min"]) / (gy["n"] - 1)  # pixel size along y
-    return colour_names, dx, dy, grid, pixels
+    return colour_names, computed, dx, dy, grid, pixels
 
 
 @app.cell
 def _(
-    ListedColormap, Patch, colour_by, colour_names, config, dx, dy,
+    ListedColormap, Patch, colour_by, colour_names, computed, config, dx, dy,
     grid, gx, gy, horizon, meta, mo, np, plt,
 ):
     _grey = "#d0d0d0"
@@ -200,8 +203,16 @@ def _(
             Patch(facecolor=_cmap(k), edgecolor="black", label=name)
             for k, name in enumerate(colour_names)
         ]
-        if np.isnan(grid).any():
-            _label = "not computed yet" if colour_by.value == "regime" else "no matching class"
+        # Grey pixels: no row yet, or a row that matches no class. Name the cases that occur.
+        _label = " or ".join(
+            name
+            for name, present in (
+                ("not computed yet", not computed.all()),
+                ("no matching class", (np.isnan(grid) & computed).any()),
+            )
+            if present
+        )
+        if _label:
             _handles.append(Patch(facecolor=_grey, edgecolor="black", label=_label))
         _ax.legend(handles=_handles, loc="upper right")
     else:
@@ -474,7 +485,8 @@ def _(
     _blocks = diagnostics["sv_gap_blocks"][0].to_numpy()
     _edges = np.arange(_blocks.size + 1) * _length
     if _limits is None:
-        _draw(_sv, _edges[:-1] + _length / 2, _blocks)
+        # One value per step of each block, so every bin gets all blocks that overlap it.
+        _draw(_sv, np.arange(_blocks.size * _length), np.repeat(_blocks, _length))
     else:
         # Draw each overlapping block over its span, even if its centre is outside the view.
         _shown = np.flatnonzero((_edges[:-1] < _limits[1]) & (_edges[1:] > _limits[0]))

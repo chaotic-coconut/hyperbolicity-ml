@@ -211,7 +211,7 @@ def _(
     _keys = pl.concat(
         [sample_random.select(data.KEYS), sample_matched.select(data.KEYS)]
     ).unique()
-    _key = data.feature_cache_key(data.load_metadata(run), _keys, features.FEATURES_VERSION)
+    _key = data.feature_cache_key(run, _keys, features.FEATURES_VERSION)
     _path = data.data_root() / "derived" / f"{run}_features_{_key}.parquet"
     if _path.exists():
         feature_table = pl.read_parquet(_path)
@@ -412,7 +412,7 @@ def _(SEED, config, data, labelled, pl):
 @app.cell
 def _(data, features, mo, pl, run, sample_border):
     _keys = sample_border.select(data.KEYS)
-    _key = data.feature_cache_key(data.load_metadata(run), _keys, features.FEATURES_VERSION)
+    _key = data.feature_cache_key(run, _keys, features.FEATURES_VERSION)
     _path = data.data_root() / "derived" / f"{run}_features_border_{_key}.parquet"
     _cached = _path.exists()
     if _cached:
@@ -449,7 +449,7 @@ def _(data, features, mo, np, pl):
 
     # Features of each window twice: for z as it is, and mirrored (-z). Cached in their own file.
     _keys = test_points.select(data.KEYS)
-    _key = data.feature_cache_key(data.load_metadata(test_run), _keys, features.FEATURES_VERSION)
+    _key = data.feature_cache_key(test_run, _keys, features.FEATURES_VERSION)
     _path = data.data_root() / "derived" / f"{test_run}_features_twins_{_key}.parquet"
     _cached = _path.exists()
     if _cached:
