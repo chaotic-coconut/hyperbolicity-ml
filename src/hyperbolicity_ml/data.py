@@ -55,7 +55,12 @@ def list_runs() -> list[str]:
 def load_metadata(run: str | Path) -> dict[str, str]:
     """The key-value metadata of the run (read from the footer of one points file)."""
     first = min((run_dir(run) / "points").glob("part-*.parquet"))
-    raw = pq.read_schema(first).metadata
+    return read_file_metadata(first)
+
+
+def read_file_metadata(first: Path) -> dict[str, str]:
+    """Read and validate metadata from a points Parquet file."""
+    raw = pq.read_schema(first).metadata or {}
     meta = {k.decode(): v.decode() for k, v in raw.items() if k != b"ARROW:schema"}
     stored = {
         int(code): name

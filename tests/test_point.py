@@ -1,11 +1,70 @@
+import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from hyperbolicity_ml import data, point
+
+
+def _fake_run_and_point(tmp_path, monkeypatch, *, screens="0:clear,1:unresolved,2:long_contraction", columns=(250, 500)):
+    run = tmp_path / "run"
+    (run / "points").mkdir(parents=True)
+    names = ",".join(f"{code}:{name}" for code, name in data.REGIME_NAMES.items())
+    metadata = {"regime_names": names, "area_screen_names": "0:clear,1:unresolved,2:long_contraction",
+                "ph_checks": json.dumps({"area_windows": [250, 500]})}
+    table = pa.table({"i": [0]}).replace_schema_metadata(metadata)
+    pq.write_table(table, run / "points" / "part-00000.parquet")
+    output = tmp_path / "fake-output"
+    output.mkdir()
+    replay_metadata = dict(metadata)
+    if screens is None:
+        del replay_metadata["area_screen_names"]
+    else:
+        replay_metadata["area_screen_names"] = screens
+    pq.write_table(table.replace_schema_metadata(replay_metadata), output / "points.parquet")
+    pq.write_table(pa.table({"x": [0]}), output / "windows.parquet")
+    pq.write_table(pa.table({f"checkpoint_sv_ecu_rate_min_{length}": [[0.0]] for length in columns}),
+                   output / "diagnostics.parquet")
+    binary = tmp_path / "henon_point"
+    binary.write_text(f"#!{sys.executable}\nimport shutil, sys\nfrom pathlib import Path\n"
+                      f"src = Path({str(output)!r})\nout = Path(sys.argv[-1])\n"
+                      "for name in ('points.parquet', 'windows.parquet', 'diagnostics.parquet'):\n"
+                      "    shutil.copyfile(src / name, out / name)\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("HENON_BIN", str(tmp_path))
+    return run, binary
+
+
+def test_run_point_reports_stderr(tmp_path, monkeypatch):
+    binary = tmp_path / "henon_point"
+    binary.write_text("#!/bin/sh\necho 'incompatible run: regenerate it' >&2\nexit 1\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("HENON_BIN", str(tmp_path))
+    with pytest.raises(RuntimeError, match="incompatible run: regenerate it"):
+        point.run_point(tmp_path, 0, 0, 0, 1000, 1000)
+
+
+@pytest.mark.parametrize("screens, columns", [
+    ("0:clear,1:unresolved,2:long_contraction", (250,)),
+    (None, (250, 500)),
+    ("0:wrong,1:unresolved,2:long_contraction", (250, 500)),
+])
+def test_run_point_rejects_old_output(tmp_path, monkeypatch, screens, columns):
+    run, _ = _fake_run_and_point(tmp_path, monkeypatch, screens=screens, columns=columns)
+    with pytest.raises(RuntimeError, match=r"henon_point.*does not match.*just build"):
+        point.run_point(run, 0, 0, 0, 1000, 1000)
+
+
+def test_run_point_accepts_current_output(tmp_path, monkeypatch):
+    run, _ = _fake_run_and_point(tmp_path, monkeypatch)
+    result = point.run_point(run, 0, 0, 0, 1000, 1000)
+    assert result.diagnostics["checkpoint_sv_ecu_rate_min_500"][0].to_list() == [0.0]
 
 
 def test_why_not_ph_classes():
@@ -121,11 +180,22 @@ def test_known_point_matches_window_checkpoint():
         if length <= 1000:
             rate = np.min(cumulative[length:] - cumulative[:-length]) / length
             assert abs(rate - diagnostics[f"checkpoint_area_rate_min_{length}"][checkpoint]) <= 1e-6
-        for area_rate, sv_rate in zip(diagnostics[f"checkpoint_area_rate_min_{length}"],
-                                      diagnostics[f"checkpoint_sv_area_rate_min_{length}"], strict=True):
-            assert np.isfinite(area_rate) == np.isfinite(sv_rate)
+            stride = max(1, length // 8)
+            # The saved increments are float32, so their accumulated rates are approximate.
+            starts = np.arange(0, 1000 - length + 1, stride)
+            matched = np.min(cumulative[starts + length] - cumulative[starts]) / length
+            assert abs(matched - diagnostics[f"checkpoint_sv_ecu_rate_min_{length}"][checkpoint]) <= 1e-6
+        for area_rate, matched, sv_rate, gap in zip(
+            diagnostics[f"checkpoint_area_rate_min_{length}"],
+            diagnostics[f"checkpoint_sv_ecu_rate_min_{length}"],
+            diagnostics[f"checkpoint_sv_area_rate_min_{length}"],
+            diagnostics[f"checkpoint_sv_gap_rate_min_{length}"], strict=True,
+        ):
+            assert np.isfinite(area_rate) == np.isfinite(matched) == np.isfinite(sv_rate) == np.isfinite(gap)
             if np.isfinite(area_rate):
-                assert area_rate <= sv_rate + 1e-9
+                assert area_rate <= matched
+                assert matched <= sv_rate + 1e-9
+                assert gap >= 0
     curve, _ = point.drawdown(area)
     assert abs(curve.max() - diagnostics["checkpoint_area_drawdown"][checkpoint]) <= 1e-4
 

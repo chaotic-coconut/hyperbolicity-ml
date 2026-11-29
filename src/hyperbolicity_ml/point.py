@@ -47,27 +47,45 @@ def run_point(
     """Run henon_point in a private directory and load its three tables."""
     binary = Path(os.environ["HENON_BIN"]) / "henon_point"
     with TemporaryDirectory(prefix="henon_point-") as out_dir:
-        proc = subprocess.run(
-            [
-                binary,
-                data.run_dir(run),
-                str(i),
-                str(j),
-                str(attempt),
-                str(n_steps),
-                str(window_length),
-                str(histogram_bins),
-                out_dir,
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    binary,
+                    data.run_dir(run),
+                    str(i),
+                    str(j),
+                    str(attempt),
+                    str(n_steps),
+                    str(window_length),
+                    str(histogram_bins),
+                    out_dir,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(error.stderr or str(error)) from error
         path = Path(out_dir)
+        settings = ph_checks(data.load_metadata(run))
+        diagnostics = pl.read_parquet(path / "diagnostics.parquet")
+        try:
+            data.read_file_metadata(path / "points.parquet")
+        except (KeyError, ValueError) as error:
+            raise RuntimeError(
+                "henon_point in $HENON_BIN does not match this code; "
+                "rebuild it with just build in henon_data"
+            ) from error
+        required = {f"checkpoint_sv_ecu_rate_min_{length}" for length in settings["area_windows"]}
+        if not required.issubset(diagnostics.columns):
+            raise RuntimeError(
+                "henon_point in $HENON_BIN does not match this code; "
+                "rebuild it with just build in henon_data"
+            )
         return PointResult(
             pl.read_parquet(path / "points.parquet"),
             pl.read_parquet(path / "windows.parquet"),
-            pl.read_parquet(path / "diagnostics.parquet"),
+            diagnostics,
             proc.stderr,
         )
 

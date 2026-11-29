@@ -8,8 +8,6 @@ app = marimo.App(width="medium")
 def _():
     # marimo turns every cell into a function. The names a cell returns can be used by
     # other cells; names starting with _ stay private to their cell.
-    from subprocess import CalledProcessError
-
     import marimo as mo
     import matplotlib.pyplot as plt
     import numpy as np
@@ -21,7 +19,6 @@ def _():
     from hyperbolicity_ml import data, point
 
     return (
-        CalledProcessError,
         ListedColormap,
         Patch,
         data,
@@ -277,9 +274,10 @@ def _(chart_image, dx, dy, grid, gx, gy, pick, plt):
 
 
 @app.cell
-def _(horizon, mo, pick):
-    # The stored length repeats the generator's last run for this orbit.
-    _stored = "stored length (reproduces the label)"
+def _(config, horizon, mo, pick):
+    # The replay turns angles on, even if the stored run had them off.
+    _stored = ("stored length (reproduces the label)" if config["analysis"].get("angles", True)
+               else "stored length (label can differ: replay uses angles)")
     angle_steps = mo.ui.dropdown(
         {
             _stored: int(pick["n_steps"][0]),
@@ -297,7 +295,7 @@ def _(horizon, mo, pick):
 
 
 @app.cell
-def _(CalledProcessError, angle_steps, mo, orbit_points, pick, point, run):
+def _(angle_steps, mo, orbit_points, pick, point, run):
     bins = 200  # histogram bins for log10(sin beta)
     # The saved window fits inside the requested measurement length.
     _i = int(pick["i"][0])
@@ -307,7 +305,7 @@ def _(CalledProcessError, angle_steps, mo, orbit_points, pick, point, run):
         _result = point.run_point(
             run, _i, _j, _a, angle_steps.value, min(orbit_points.value, angle_steps.value), bins
         )
-    except (CalledProcessError, KeyError, OSError) as _error:
+    except (RuntimeError, KeyError, OSError) as _error:
         _message = getattr(_error, "stderr", None) or str(_error)
         mo.stop(True, mo.md(f"henon_point failed\n\n```text\n{_message}\n```"))
     detail = _result.points
@@ -382,6 +380,9 @@ def _(config, detail, diagnostics, mo, ph_settings, plt, unresolved_angles):
     _drawdown.set_ylabel("Area drawdown")
     _sv.plot(_steps, diagnostics["checkpoint_sv_gap_min"][0], ".-")
     _sv.set_ylabel("Minimum singular-value gap")
+    if not ph_settings["sv_gap_product_steps"]:
+        _sv.text(0.5, 0.5, "Not computed: this run has\nanalysis.sv_gap_product_steps = 0",
+                 transform=_sv.transAxes, ha="center", va="center")
 
     # The dashed line marks the prefix used by the uniformity checks.
     for _ax in (_le, _angles, _rates, _drawdown, _sv):
@@ -396,7 +397,7 @@ def _(config, detail, diagnostics, mo, ph_settings, plt, unresolved_angles):
 
 
 @app.cell
-def _(detail, diagnostics, mo, np, ph_settings, plt):
+def _(detail, diagnostics, mo, np, ph_settings, plt, unresolved_angles):
     _steps = diagnostics["checkpoint_steps"][0].to_numpy()
     mo.stop(_steps.size == 0, mo.md("No checkpoints for this orbit."))
     _lengths = ph_settings["area_windows"]
@@ -406,19 +407,27 @@ def _(detail, diagnostics, mo, np, ph_settings, plt):
     _violations = False
     for _length in _lengths:
         _area = np.asarray(diagnostics[f"checkpoint_area_rate_min_{_length}"][0])
+        _matched = np.asarray(diagnostics[f"checkpoint_sv_ecu_rate_min_{_length}"][0])
         _sv_area = np.asarray(diagnostics[f"checkpoint_sv_area_rate_min_{_length}"][0])
-        _violations |= bool(np.any(_area > _sv_area + 1e-9))
+        _violations |= bool(np.any(_area > _matched) or np.any(_matched > _sv_area + 1e-9))
     for _index, _style, _label in ((-1, "-", "last"),
                                     (int(_prefix[0]) if _prefix.size else None, ":", "prefix")):
         if _index is None:
             continue
         for _ax, _column, _name, _color in (
             (_area_ax, "checkpoint_area_rate_min", "E^cu", "C0"),
+            (_area_ax, "checkpoint_sv_ecu_rate_min", "E^cu at SV starts", "C3"),
             (_area_ax, "checkpoint_sv_area_rate_min", "singular-value area", "C1"),
             (_gap_ax, "checkpoint_sv_gap_rate_min", "singular-value gap", "C2"),
         ):
             _values = [diagnostics[f"{_column}_{length}"][0][_index] for length in _lengths]
-            _ax.plot(_lengths, _values, marker="o", ls=_style, color=_color, label=f"{_name}, {_label}")
+            _raw = "beta2" in unresolved_angles and _column in ("checkpoint_area_rate_min", "checkpoint_sv_ecu_rate_min")
+            # Dashed and dash-dot distinguish last and prefix when both curves are raw.
+            _line_style = ("--" if _label == "last" else "-.") if _raw else _style
+            _marker = "s" if _column == "checkpoint_sv_ecu_rate_min" else "o"
+            _ax.plot(_lengths, _values, marker=_marker, ls=_line_style,
+                     color="grey" if _raw else _color,
+                     label=f"{_name}{' (raw)' if _raw else ''}, {_label}")
     _area_ax.axhline(0, color="gray", lw=0.8)
     _area_ax.axhline(ph_settings["area_rate_min"], color="gray", ls="--", label="area_rate_min")
     if detail["le2"][0] is not None and detail["le3"][0] is not None:
@@ -431,8 +440,16 @@ def _(detail, diagnostics, mo, np, ph_settings, plt):
     _gap_ax.set_ylabel("Minimum singular-value gap rate")
     _fig.suptitle("Lower edge against window length")
     _fig.tight_layout()
-    _note = mo.md("The E^cu curve tests (V). The singular-value area curve uses the most expanded plane and is never below it. With domination, the two differ by a bounded amount. A positive ln(s2/s3) / L that stays flat as L grows is the domination criterion.")
-    _warning = mo.callout(mo.md("E^cu minimum exceeds the singular-value area minimum. This indicates a bug."), kind="warn") if _violations else None
+    _strides = ", ".join(f"L = {length}: {max(1, length // 8)}" for length in _lengths)
+    _note = mo.md(
+        "All curves are minima over windows of this one orbit: a finite-orbit screen, not a proof. "
+        "Singular-value windows start every max(1, L // 8) steps; strides: " + _strides + ". "
+        "The gap between the E^cu curves comes from sampling. The gap between matched E^cu "
+        "and singular-value area comes from plane orientation and is bounded under domination. "
+        "A positive ln(s2/s3) / L that does not fall with L agrees with domination along "
+        "this orbit; it does not prove it."
+    )
+    _warning = mo.callout(mo.md("The window minimum relations are violated. This indicates a bug."), kind="warn") if _violations else None
     mo.vstack([_fig, _note, *([_warning] if _violations else [])])
     return
 
@@ -502,12 +519,18 @@ def _(
     _angles.set_ylabel("Sine of angle")
     _angles.legend()
 
-    if _length:
-        _draw(_rate, _steps, point.moving_mean(_area, _length), label=f"{_length}-step mean")
+    for _mean_length in dict.fromkeys((ph_settings["area_rate_window"], ph_settings["area_long_window"])):
+        _draw(_rate, _steps, point.moving_mean(_area, _mean_length),
+              color=f"C{0 if _mean_length == ph_settings['area_rate_window'] else 1}",
+              label=f"{_mean_length}-step mean")
     _long = ph_settings["area_long_window"]
     _argmin = diagnostics[f"area_rate_argmin_{_long}"][0]
+    _outside = None
     if _argmin is not None and _long <= _argmin <= _area.size:
         _rate.axvspan(_argmin - _long - 0.5, _argmin - 0.5, color="C1", alpha=0.25, label=f"minimum L = {_long}")
+    elif _argmin is not None and _argmin > _area.size:
+        # In the title, so the legend cannot cover it.
+        _outside = f"The minimum {_long}-step window ends at step {_argmin}, after the saved window."
     _rate.axhline(detail["le1"][0] + detail["le2"][0], color="gray", ls="--", label="LE1 + LE2")
     _rate.set_ylabel("Log-area growth per step")
     _rate.legend()
@@ -523,12 +546,17 @@ def _(
         if _shown.size:
             _sv.stairs(_blocks[_shown], _edges[_shown[0] : _shown[-1] + 2], baseline=None)
     _sv.set_ylabel("Singular-value gap per block")
+    if not _length:
+        _sv.text(0.5, 0.5, "Not computed: this run has\nanalysis.sv_gap_product_steps = 0",
+                 transform=_sv.transAxes, ha="center", va="center")
     for _ax in (_rate, _sv):
         _ax.set_xlabel("Step index")
     _distance.set_xlim(_limits if _limits is not None else (0, _area.size))
     _full = detail["area_drawdown_final"][0]
     _full_label = "not run" if _full is None else f"{_full:.6g}"
     _title = f"Window diagnostics\nDeepest drawdown: {_drawdowns.max():.6g} saved, {_full_label} full run"
+    if _outside:
+        _title += "\n" + _outside
     if _zoom and _deepest is None:
         _title += "\nNo drawdown in the saved window. Showing the full window."
     _fig.suptitle(_title)
@@ -603,13 +631,31 @@ def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point, unresol
 
 
 @app.cell
-def _(bins, config, detail, mo, np, orbit, plt):
-    # How small the angles get along the recomputed orbit.
-    # Left: the histogram of log10(sin beta), as the fraction of steps per bin.
-    # Right: F(x), the fraction of steps with log10(sin beta) below x.
+def _(bins, config, detail, diagnostics, mo, np, orbit, ph_settings, plt, unresolved_angles):
+    # The distributions behind the three tests. Each row has a histogram (left) and
+    # F(x), the fraction of values below x (right). All three tests look at the lower tail.
+    # Row 1: log10(sin beta) over the whole replay, from the henon_point histograms.
+    # Row 2: the area rate G_L / L of every window of L steps in the saved window.
+    # Row 3: ln(s2 / s3) per step of each singular-value block in the saved window.
     mo.stop(orbit.height == 0)
+    _area = diagnostics["area_increment"][0].to_numpy()
+    _product_steps = ph_settings["sv_gap_product_steps"]
+    _blocks = diagnostics["sv_gap_blocks"][0].to_numpy()
+    _rows = 1 + (_area.size > 0) + (_blocks.size > 0)
+    _fig, _axes = plt.subplots(_rows, 2, figsize=(11, 3.5 * _rows), squeeze=False)
+
+    def _histogram(left, right, values, edges, color, label):
+        # Fractions of all values, so the rows with different counts compare.
+        fraction = np.histogram(values, edges)[0] / values.size
+        left.stairs(fraction, edges, color=color, label=label)
+        right.step(edges[1:], np.cumsum(fraction), where="post", color=color, label=label)
+
+    def _full_minimum(name, scale=1):
+        value = detail[name][0]
+        return "" if value is None or not np.isfinite(value) else f", full run min {value / scale:.3g}"
+
+    ax_h, ax_c = _axes[0]
     _edges = np.linspace(-10, 0, bins + 1)  # bin edges: the log_histogram range in analysis.hpp
-    fig_h, (ax_h, ax_c) = plt.subplots(1, 2, figsize=(11, 3.5))
     for _name, _label, _color in (
         ("beta1", r"$\beta_1$: $E^u$ vs $E^{cs}$", "C0"),
         ("beta2", r"$\beta_2$: $E^{cu}$ vs $E^{ss}$", "C1"),
@@ -638,10 +684,57 @@ def _(bins, config, detail, mo, np, orbit, plt):
         _ax.set_xlabel(r"$\log_{10}\sin\beta$")
     ax_h.set_ylabel("fraction of steps per bin")
     ax_c.set_ylabel("fraction of steps below x")
-    ax_h.legend(fontsize=8)
-    ax_c.legend(fontsize=8)
-    fig_h.tight_layout()
-    fig_h
+    ax_h.set_title(f"Angles, whole replay ({detail['n_steps'][0]:,} steps)")
+
+    if _area.size:
+        _left, _right = _axes[1]
+        _sums = np.r_[0.0, np.cumsum(_area, dtype=np.float64)]
+        _rates = {
+            length: (_sums[length:] - _sums[:-length]) / length
+            for length in ph_settings["area_windows"] if length < _sums.size
+        }
+        _values = np.concatenate(list(_rates.values()))
+        # Start at 0 or below, so a gap between 0 and the lower edge shows.
+        _edges = np.linspace(min(_values.min(), 0.0), _values.max(), bins + 1)
+        for _index, (_length, _rate) in enumerate(_rates.items()):
+            _histogram(_left, _right, _rate, _edges, f"C{_index}",
+                       f"L = {_length}" + _full_minimum(f"area_rate_min_final_{_length}"))
+        for _ax in (_left, _right):
+            _ax.axvline(0, color="gray", lw=0.8)
+            _ax.axvline(ph_settings["area_rate_min"], color="gray", ls="--", lw=0.8, label="area_rate_min")
+            _ax.set_yscale("log")
+            _ax.set_xlabel(r"$G_L / L$, log-area growth per step")
+        _left.set_ylabel("fraction of windows per bin")
+        _right.set_ylabel("fraction of windows below x")
+        _raw = " (raw)" if "beta2" in unresolved_angles else ""
+        _left.set_title(f"E^cu area rate{_raw}, saved window ({_area.size:,} steps)")
+
+    if _blocks.size:
+        _left, _right = _axes[-1]
+        _histogram(_left, _right, _blocks / _product_steps,
+                   np.linspace(min(_blocks.min(), 0.0), _blocks.max(), bins + 1) / _product_steps,
+                   "C2", f"{_product_steps}-step blocks" + _full_minimum("sv_gap_min_final", _product_steps))
+        for _ax in (_left, _right):
+            _ax.axvline(0, color="gray", lw=0.8)
+            if detail["le2"][0] is not None and detail["le3"][0] is not None:
+                _ax.axvline(detail["le2"][0] - detail["le3"][0], color="gray", ls="--", lw=0.8, label="LE2 - LE3")
+            _ax.set_yscale("log")
+            _ax.set_xlabel(r"$\ln(s_2/s_3)$ per step")
+        _left.set_ylabel("fraction of blocks per bin")
+        _right.set_ylabel("fraction of blocks below x")
+        _left.set_title(f"Singular-value gap, saved window ({_blocks.size:,} blocks)")
+
+    # One legend per row, in a corner that F(x) does not reach: upper left for the angles,
+    # where F is near 0, and lower right for the rates, where F is near 1.
+    for _row, (_left, _right) in enumerate(_axes):
+        _right.legend(fontsize=8, loc="upper left" if _row == 0 else "lower right")
+    _fig.tight_layout()
+    _note = mo.md(
+        "The angle row covers the whole replay. The area and singular-value rows cover only the "
+        "saved window, so the lowest windows of the full run can be outside them. "
+        "The legends give the full-run minima."
+    )
+    mo.vstack([_fig, _note])
     return
 
 
