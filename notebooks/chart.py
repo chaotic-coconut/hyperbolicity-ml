@@ -290,8 +290,10 @@ def _(config, horizon, mo, pick):
     orbit_points = mo.ui.dropdown(
         {"1e4": 10_000, "1e5": 100_000}, value="1e5", label="points in 3D"
     )
-    mo.hstack([angle_steps, orbit_points], justify="start")  # side by side
-    return angle_steps, orbit_points
+    # The notes are separate cells, so this switch does not redraw the figures.
+    explanations = mo.ui.checkbox(value=True, label="notes and formulas")
+    mo.hstack([angle_steps, orbit_points, explanations], justify="start")  # side by side
+    return angle_steps, explanations, orbit_points
 
 
 @app.cell
@@ -327,6 +329,63 @@ def _(config, detail, mo, ph_settings, pick, point):
         *("| " + " | ".join(row) + " |" for row in _rows),
     ]
     mo.md("### PH checks\n\n" + "\n".join(_table))
+    return
+
+
+@app.cell
+def _(config, explanations, mo, ph_settings):
+    mo.stop(not explanations.value)
+    _labels = config["labels"]
+    mo.md(
+        r"""
+**Notation, used under all figures.** The map is $x_{k+1} = F(x_k)$ with Jacobian
+$J_k = DF(x_k)$ and $\det J_k = B$. The steps $k = 1, \dots, n$ are the measured steps after
+the transient, $n$ is the orbit length, and $p = n/10$ is the prefix.
+
+- Forward sweep: $u_{k+1} = J_k u_k / \lVert J_k u_k \rVert$ spans $E^u$, and
+  $\nu_{k+1} = J_k^{-T} \nu_k / \lVert J_k^{-T} \nu_k \rVert$ is the unit normal of $E^{cu}$.
+- Backward sweep: $s_k$ spans $E^{ss}$ (iterated with $J^{-1}$), and $\mu_k$ is the unit
+  normal of $E^{cs}$ (iterated with $J^{T}$).
+- Exponents: $\Lambda_1 = \frac{1}{n} \sum_{k=1}^{n} \ln \lVert J_k u_k \rVert$,
+  $\Lambda_3 = -\frac{1}{n} \sum_{k=1}^{n} \ln \lVert J_k^{-T} \nu_k \rVert$,
+  $\Lambda_2 = \ln|B| - \Lambda_1 - \Lambda_3$.
+- Angles: $\sin\beta_{1,k} = |\langle u_k, \mu_k \rangle|$ ($E^u$ against $E^{cs}$) and
+  $\sin\beta_{2,k} = |\langle \nu_k, s_k \rangle|$ ($E^{cu}$ against $E^{ss}$).
+  `min_beta2` $= \arcsin \min_{k \le n} \sin\beta_{2,k}$; `min_beta2_prefix` uses $k \le p$.
+- Area: $a_k = \ln|B| + \ln \lVert J_k^{-T} \nu_k \rVert$ is the log of the area growth of
+  $E^{cu}$ in step $k$. $A(0) = 0$ and $A(k) = a_1 + \dots + a_k$, so $A(n)/n = \Lambda_1 + \Lambda_2$.
+- Windows: $G_L(k) = A(k) - A(k - L)$ for $L \le k$. Over the steps up to $N$, the minimum
+  rate is $r_L(N) = \min_{L \le k \le N} G_L(k)/L$ and the nonpositive count is
+  $c_L(N) = \#\{k \le N : G_L(k) \le 0\}$.
+- Drawdown: $D(k) = \max_{0 \le j \le k} A(j) - A(k)$, the fall of $A$ below its earlier record.
+- Singular values of the product $P$ of $L$ Jacobians: $s_1 \ge s_2 \ge s_3$ with
+  $s_1 = \lVert P \rVert_2$, $s_3 = 1 / \lVert P^{-T} \rVert_2$ and $s_2 = |B|^L / (s_1 s_3)$.
+  $\ln(s_1 s_2) = L \ln|B| - \ln s_3$ is the largest log-area growth of any plane, and
+  $\ln(s_2 / s_3)$ is the gap.
+- Blocks: $\delta_b = \ln(s_2/s_3)$ of the product over the steps $(b-1) L_b + 1, \dots, b L_b$.
+  The blocks do not overlap.
+
+**Table rows.** LE1 + LE2 $= \Lambda_1 + \Lambda_2$. LE3 $= \Lambda_3$.
+LE2 − LE3 $= \Lambda_2 - \Lambda_3$ must exceed `le_zero`, else $E^{cu}$ and $E^{ss}$ are not
+resolved. The sine ratio is $\sin(\text{min\_beta2}) / \sin(\text{min\_beta2\_prefix})$: how
+far $\beta_2$ fell between step $p$ and step $n$. Nonpositive windows $= c_{L_\ell}(n)$.
+Min area rate $= r_{L_r}(n)$. Kept share $= r_{L_\ell}(n) / r_{L_\ell}(p)$.
+`sv_gap_min` is $\min_b \delta_b$ at $p$ → at $n$; "normalized" divides it by
+$L_b (\Lambda_2 - \Lambda_3)$.
+
+**Decision.** PH needs the first four rows, the sine ratio, and a clear area screen.
+The screen gives long contraction if $c_{L_\ell}(n) > 0$. Otherwise it gives clear if the
+min area rate and the kept share pass, and unresolved if not. "Stored" is the chart run;
+"Recomputed" is this replay.
+"""
+        + rf"""
+Here $L_r$ = {ph_settings["area_rate_window"]}, $L_\ell$ = {ph_settings["area_long_window"]},
+$L_b$ = {ph_settings["sv_gap_product_steps"]}, `area_rate_min` = {ph_settings["area_rate_min"]},
+`area_keep_ratio` = {ph_settings["area_keep_ratio"]},
+`beta2_fall_ratio` = {ph_settings["beta2_fall_ratio"]}, `beta_min` = {_labels["beta_min"]},
+`le_zero` = {_labels["le_zero"]}.
+"""
+    )
     return
 
 
@@ -378,11 +437,14 @@ def _(config, detail, diagnostics, mo, ph_settings, plt, unresolved_angles):
     _rates.legend()
     _drawdown.plot(_steps, diagnostics["checkpoint_area_drawdown"][0], ".-")
     _drawdown.set_ylabel("Area drawdown")
-    _sv.plot(_steps, diagnostics["checkpoint_sv_gap_min"][0], ".-")
-    _sv.set_ylabel("Minimum singular-value gap")
-    if not ph_settings["sv_gap_product_steps"]:
+    _block = ph_settings["sv_gap_product_steps"]
+    if _block:
+        # Per step, as in the other singular-value plots.
+        _sv.plot(_steps, diagnostics["checkpoint_sv_gap_min"][0] / _block, ".-")
+    else:
         _sv.text(0.5, 0.5, "Not computed: this run has\nanalysis.sv_gap_product_steps = 0",
                  transform=_sv.transAxes, ha="center", va="center")
+    _sv.set_ylabel("Minimum singular-value gap per step")
 
     # The dashed line marks the prefix used by the uniformity checks.
     for _ax in (_le, _angles, _rates, _drawdown, _sv):
@@ -393,6 +455,28 @@ def _(config, detail, diagnostics, mo, ph_settings, plt, unresolved_angles):
     _fig.suptitle("Convergence at checkpoints")
     _fig.tight_layout()
     _fig
+    return
+
+
+@app.cell
+def _(explanations, mo, orbit):
+    mo.stop(not explanations.value or orbit.height == 0)
+    mo.md(
+        r"""
+Each point is measured over the first $N$ steps, for
+$N \in \{10^3, 2 \cdot 10^3, 5 \cdot 10^3, 10^4, \dots\}$ below $n$, and for $N = p$ and $N = n$.
+A curve that still moves at the right end has not converged. The dashed vertical line is
+$N = p$, the step that the sine ratio and the kept share compare with $n$.
+
+- LE1, LE2, LE3: $\Lambda_i(N)$, the sums of the exponents taken over $k \le N$ and divided
+  by $N$. LE2 has its own scale on the right.
+- Minimum angle: $\min_{k \le N} \beta_{i,k}$. Dashed: `beta_min`.
+- Minimum area rate: $r_L(N)$ for each $L$. Dashed: `area_rate_min`.
+- Area drawdown: $\max_{k \le N} D(k)$.
+- Minimum singular-value gap per step: $\min_b \delta_b / L_b$ over the blocks that end by
+  step $N$.
+"""
+    )
     return
 
 
@@ -440,17 +524,37 @@ def _(detail, diagnostics, mo, np, ph_settings, plt, unresolved_angles):
     _gap_ax.set_ylabel("Minimum singular-value gap rate")
     _fig.suptitle("Lower edge against window length")
     _fig.tight_layout()
-    _strides = ", ".join(f"L = {length}: {max(1, length // 8)}" for length in _lengths)
-    _note = mo.md(
-        "All curves are minima over windows of this one orbit: a finite-orbit screen, not a proof. "
-        "Singular-value windows start every max(1, L // 8) steps; strides: " + _strides + ". "
-        "The gap between the E^cu curves comes from sampling. The gap between matched E^cu "
-        "and singular-value area comes from plane orientation and is bounded under domination. "
-        "A positive ln(s2/s3) / L that does not fall with L agrees with domination along "
-        "this orbit; it does not prove it."
-    )
     _warning = mo.callout(mo.md("The window minimum relations are violated. This indicates a bug."), kind="warn") if _violations else None
-    mo.vstack([_fig, _note, *([_warning] if _violations else [])])
+    mo.vstack([_fig, *([_warning] if _violations else [])])
+    return
+
+
+@app.cell
+def _(explanations, mo, orbit, ph_settings):
+    mo.stop(not explanations.value or orbit.height == 0)
+    _strides = ", ".join(f"{length // 8 or 1} for L = {length}" for length in ph_settings["area_windows"])
+    mo.md(
+        r"""
+For each window length $L$, the smallest rate over the windows that end by step $n$ (solid,
+"last") or by step $p$ (dotted, "prefix"). The singular-value windows start only every
+$d_L = \max(1, \lfloor L/8 \rfloor)$ steps. $S_L(N)$ is the set of their end steps up to $N$.
+
+- E^cu (blue): $r_L(N) = \min_{L \le k \le N} G_L(k)/L$, over all windows.
+- E^cu at SV starts (red): $\min_{k \in S_L(N)} G_L(k)/L$, over the singular-value windows.
+- Singular-value area (orange): $\min_{k \in S_L(N)} \ln(s_1 s_2)/L$, with $P = J_k \cdots J_{k-L+1}$.
+- Singular-value gap (right): $\min_{k \in S_L(N)} \ln(s_2/s_3)/L$.
+  Dashed: $\Lambda_2 - \Lambda_3$, its limit for large $L$.
+- Reference lines: 0 (solid) and `area_rate_min` (dashed).
+
+Blue ≤ red, because red uses a subset of the windows. Red ≤ orange, because no plane grows
+by more than $s_1 s_2$, so $G_L(k) \le \ln(s_1 s_2)$ for the same window. A violation shows a
+warning. Blue to red is the cost of the coarse start grid. Red to orange is how far $E^{cu}$
+is from the most expanded plane. Under domination, this difference is bounded, so per step it
+shrinks as $L$ grows. A positive gap rate that does not fall with $L$ agrees with domination
+along this orbit. It does not prove it: all curves are minima over one finite orbit.
+"""
+        + f"\nStrides $d_L$: {_strides}."
+    )
     return
 
 
@@ -535,7 +639,8 @@ def _(
     _rate.set_ylabel("Log-area growth per step")
     _rate.legend()
 
-    _blocks = diagnostics["sv_gap_blocks"][0].to_numpy()
+    # Gap per step, as in the other singular-value plots. With no blocks, the array is empty.
+    _blocks = diagnostics["sv_gap_blocks"][0].to_numpy() / (_length or 1)
     _edges = np.arange(_blocks.size + 1) * _length
     if _limits is None:
         # One value per step of each block, so every bin gets all blocks that overlap it.
@@ -545,10 +650,13 @@ def _(
         _shown = np.flatnonzero((_edges[:-1] < _limits[1]) & (_edges[1:] > _limits[0]))
         if _shown.size:
             _sv.stairs(_blocks[_shown], _edges[_shown[0] : _shown[-1] + 2], baseline=None)
-    _sv.set_ylabel("Singular-value gap per block")
+    _sv.set_ylabel(f"Singular-value gap per step\n({_length}-step blocks)")
     if not _length:
         _sv.text(0.5, 0.5, "Not computed: this run has\nanalysis.sv_gap_product_steps = 0",
                  transform=_sv.transAxes, ha="center", va="center")
+    elif detail["le2"][0] is not None and detail["le3"][0] is not None:
+        _sv.axhline(detail["le2"][0] - detail["le3"][0], color="gray", ls="--", label="LE2 - LE3")
+        _sv.legend()
     for _ax in (_rate, _sv):
         _ax.set_xlabel("Step index")
     _distance.set_xlim(_limits if _limits is not None else (0, _area.size))
@@ -566,6 +674,31 @@ def _(
 
 
 @app.cell
+def _(explanations, mo, orbit):
+    mo.stop(not explanations.value or orbit.height == 0)
+    mo.md(
+        r"""
+Only the saved window: the first $W$ measured steps, $k = 1, \dots, W$, with $W$ set by
+"points in 3D". The area curves come from the saved float32 increments $a_k$. In the full view, each band
+spans the minimum to the maximum of the curve over bins of 200 steps. The zoom view draws the
+curves as lines, from the deepest drawdown minus to plus the half-width.
+
+- Drawdown: $D(k)$. The shaded span runs from the record step $j$ to the step $k$ of the
+  largest $D(k)$. The title compares $\max_{k \le W} D(k)$ with $\max_{k \le n} D(k)$.
+- Sine of angle: $\sin\beta_{1,k}$ and $\sin\beta_{2,k}$.
+- Log-area growth: the moving means $G_m(k)/m = (a_{k-m+1} + \dots + a_k)/m$ for $m = L_r$
+  and $m = L_\ell$, the window lengths of the screen. The smallest value of the $L_\ell$ curve
+  over the whole run is $r_{L_\ell}(n)$. The shaded span marks that window if it lies in the
+  saved window; otherwise the title gives its end step. Dashed: $\Lambda_1 + \Lambda_2$, the mean
+  of $a_k$.
+- Singular-value gap per step: $\delta_b / L_b$, drawn over the steps of block $b$.
+  Dashed: $\Lambda_2 - \Lambda_3$.
+"""
+    )
+    return
+
+
+@app.cell
 def _(mo, orbit):
     mo.stop(orbit.height == 0)
     orbit_colour = mo.ui.dropdown(
@@ -578,7 +711,23 @@ def _(mo, orbit):
 
 
 @app.cell
-def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point, unresolved_angles):
+def _(config, diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, plt, point, unresolved_angles):
+    def _colour_bar(low, high, mark, mark_label):
+        # Label both ends, and the reference if its label does not overlap an end label.
+        # Drop the round ticks that would overlap these labels.
+        if high <= low:
+            return {"tickvals": [low], "ticktext": [f"{low:.3g}"]}
+        space = 0.06 * (high - low)
+        values, labels = [low, high], [f"{low:.3g} (min)", f"{high:.3g} (max)"]
+        if low + space < mark < high - space:
+            values.append(mark)
+            labels.append(mark_label)
+        for tick in plt.MaxNLocator(nbins=6).tick_values(low, high):
+            if low <= tick <= high and all(abs(tick - value) > space for value in values):
+                values.append(tick)
+                labels.append(f"{tick:g}")
+        return {"tickvals": values, "ticktext": labels}
+
     mo.stop(orbit.height == 0, mo.md("This orbit escapes; nothing to draw."))
     _z = orbit["series"][0].to_numpy()
     _indices = np.arange(max(0, _z.size - 2))
@@ -597,16 +746,31 @@ def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point, unresol
             _values = point.log_positive(_values)
             if _signal.removeprefix("sin_") in unresolved_angles:
                 _title += " (raw, gap unresolved)"
+            # The PH rule needs beta2 above beta_min. beta1 gets the same reference.
+            _mark = float(np.log10(np.sin(config["labels"]["beta_min"])))
+            _mark_label = f"{_mark:.3g} (beta_min)"
         else:
             _values = point.moving_mean(_values, 30)
+            # No threshold applies to 30-step means. Zero separates growth from contraction.
+            _mark, _mark_label = 0.0, "0"
         # Point m uses three saved z values and belongs to the state after m + 3 steps.
         _values = _values[3 : 3 + _indices.size]
         _has_value = np.isfinite(_values)
         _indices = _indices[:_values.size][_has_value]
-        _marker.update(
-            color=_values[_has_value], colorscale="Viridis", showscale=True,
-            colorbar={"title": _title},
-        )
+        _shown = _values[_has_value]
+        if _shown.size:
+            _low, _high = float(_shown.min()), float(_shown.max())
+            _where = "below the range" if _mark < _low else "above the range" if _mark > _high else ""
+            # The title always gives the threshold, also when it has no tick.
+            if _signal.startswith("sin_"):
+                _title += f"<br>beta_min at {_mark:.3g}" + (f", {_where}" if _where else "")
+            elif _where:
+                _title += f"<br>0 is {_where}"
+            _marker.update(
+                color=_shown, colorscale="Viridis", cmin=_low, cmax=_high, showscale=True,
+                # The blank line keeps the label of the top end clear of the title.
+                colorbar={"title": _title + "<br>&nbsp;", **_colour_bar(_low, _high, _mark, _mark_label)},
+            )
     mo.stop(_indices.size == 0, mo.md("No points with this orbit colour."))
     fig3d = go.Figure(
         go.Scatter3d(
@@ -627,6 +791,30 @@ def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point, unresol
         title=f"{gx['name']} = {pick[gx['name']][0]:.5f}, {gy['name']} = {pick[gy['name']][0]:.5f}",
     )
     fig3d
+    return
+
+
+@app.cell
+def _(explanations, mo, orbit):
+    mo.stop(not explanations.value or orbit.height == 0)
+    mo.md(
+        r"""
+The saved window in phase space. The map sets $x_{k+1} = y_k$ and $y_{k+1} = z_k$, so each
+point $(z_m, z_{m+1}, z_{m+2})$ of the saved $z$ series is one state $(x, y, z)$.
+The colour belongs to the step of that state:
+
+- local area rate: $G_{30}(k)/30$, the mean of $a_k$ over the last 30 steps;
+- local stretch: the mean of $\ln \lVert J_k u_k \rVert$ over the last 30 steps;
+- $\log_{10} \sin\beta_{1,k}$ or $\log_{10} \sin\beta_{2,k}$.
+
+The colour bar spans the smallest to the largest shown value and labels both ends. It also
+marks a reference: $\log_{10} \sin(\text{beta\_min})$ for the angles, and 0 for the local
+rates, where growth changes to contraction. No threshold of the PH checks applies to 30-step
+means. For the angles, the colour bar title always gives `beta_min`. The title also says when
+the reference is outside the range. The reference has no tick when its label would overlap
+an end label.
+"""
+    )
     return
 
 
@@ -729,12 +917,34 @@ def _(bins, config, detail, diagnostics, mo, np, orbit, ph_settings, plt, unreso
     for _row, (_left, _right) in enumerate(_axes):
         _right.legend(fontsize=8, loc="upper left" if _row == 0 else "lower right")
     _fig.tight_layout()
-    _note = mo.md(
-        "The angle row covers the whole replay. The area and singular-value rows cover only the "
-        "saved window, so the lowest windows of the full run can be outside them. "
-        "The legends give the full-run minima."
+    _fig
+    return
+
+
+@app.cell
+def _(explanations, mo, orbit):
+    mo.stop(not explanations.value or orbit.height == 0)
+    mo.md(
+        r"""
+Each row has a histogram (left, the fraction of values per bin) and
+$F(x) = \#\{\text{values} < x\} / \#\{\text{values}\}$ (right). All three tests look at the
+lower tail, so read the left end of $F$. On the log axis, the smallest visible $F$ is
+$1/\#\{\text{values}\}$.
+
+- Angles, whole replay: the values $\log_{10} \sin\beta_{i,k}$ for $k = 1, \dots, n$, in bins
+  on $[-10, 0]$. Steps with $\sin\beta < 10^{-10}$ count in $F$. Dashed:
+  $\log_{10} \sin(\text{beta\_min})$. Dotted: $F(x) = 10^x$, slope 1 on these axes. In these
+  maps the $\beta_1$ tail and a non-PH $\beta_2$ tail follow about this slope. A PH $\beta_2$
+  ends at a hard edge.
+- E^cu area rate, saved window: the values $G_L(k)/L$ for $L \le k \le W$, that is
+  $W - L + 1$ overlapping windows for each $L$. Neighbouring windows share most steps, so the
+  counts are not independent. Solid: 0. Dashed: `area_rate_min`. Legend: $r_L(n)$, the
+  minimum over the whole replay.
+- Singular-value gap, saved window: the values $\delta_b / L_b$ of the $\lfloor W / L_b \rfloor$
+  blocks. Solid: 0. Dashed: $\Lambda_2 - \Lambda_3$. Legend: $\min_b \delta_b / L_b$ over the
+  whole replay.
+"""
     )
-    mo.vstack([_fig, _note])
     return
 
 
