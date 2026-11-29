@@ -4,11 +4,10 @@ A run is a directory under $HENON_DATA with config.toml, points/part-*.parquet
 (one row per orbit) and, if windows were on, windows/part-*.parquet (one row
 per successful orbit, with the z series). Every part carries the run metadata.
 The keys are config_toml, git_hash, compiler, build_type, regime_names,
-status_names and ph_checks. Each part also has chunk_index and table_kind.
+status_names, ph_checks and area_screen_names. Each part also has chunk_index and table_kind.
 
-Regime 3 (pseudohyperbolic) means that the PH rule and both uniformity
-checks passed. An orbit that passes the PH rule but fails a check, or
-has no check result, is regime 2.
+Regime 3 (pseudohyperbolic) requires the PH rule, a clear area screen,
+and beta2_unresolved false. A failed or missing check gives regime 2.
 """
 
 import json
@@ -31,6 +30,9 @@ REGIME_NAMES = {
     3: "pseudohyperbolic",
     4: "hyperbolic",
 }
+
+AREA_CLEAR, AREA_UNRESOLVED, AREA_LONG_CONTRACTION = range(3)
+AREA_SCREEN_NAMES = {0: "clear", 1: "unresolved", 2: "long_contraction"}
 
 KEYS = ["i", "j", "attempt"]  # identify one orbit within a run
 
@@ -61,6 +63,15 @@ def load_metadata(run: str | Path) -> dict[str, str]:
     }
     if stored != REGIME_NAMES:
         raise ValueError(f"regime codes in {first} differ from this module: {stored}")
+    if "area_screen_names" not in meta:
+        raise ValueError("run made before the window area screen; regenerate it")
+    try:
+        screens = {int(code): name for code, name in
+                   (item.split(":") for item in meta["area_screen_names"].split(","))}
+    except ValueError as error:
+        raise ValueError("invalid area screen names") from error
+    if screens != AREA_SCREEN_NAMES:
+        raise ValueError(f"area screen codes in {first} differ from this module: {screens}")
     return meta
 
 

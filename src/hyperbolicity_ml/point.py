@@ -19,8 +19,8 @@ WHY_NOT_PH = (
     "regular",
     "chaotic, pilot label only",
     "PH rule failed at H",
-    "area drift",
-    "area check missing",
+    "long area contraction",
+    "area unresolved",
     "beta2 falling or missing",
     "PH",
     "hyperbolic",
@@ -74,7 +74,10 @@ def run_point(
 
 def ph_checks(metadata: dict[str, str]) -> dict:
     """Read the PH settings from the run metadata."""
-    return json.loads(metadata["ph_checks"])
+    settings = json.loads(metadata["ph_checks"])
+    if "area_windows" not in settings:
+        raise ValueError("run made before the window area screen; regenerate it")
+    return settings
 
 
 def label_horizon(config: dict) -> int:
@@ -86,7 +89,7 @@ def why_not_ph(horizon: int) -> pl.Expr:
     regime = pl.col("regime")
     chaotic = regime == data.CHAOTIC
     steps = pl.col("n_steps")
-    area = pl.col("area_drift")
+    area = pl.col("area_screen")
     beta = pl.col("beta2_unresolved")
     return (
         pl.when(regime == data.ESCAPED)
@@ -97,11 +100,11 @@ def why_not_ph(horizon: int) -> pl.Expr:
         .then(pl.lit("chaotic, pilot label only"))
         .when(chaotic & (steps == horizon) & area.is_null() & beta.is_null())
         .then(pl.lit("PH rule failed at H"))
-        .when(chaotic & area)
-        .then(pl.lit("area drift"))
-        .when(chaotic & area.is_null() & beta.is_not_null())
-        .then(pl.lit("area check missing"))
-        .when(chaotic & ~area & beta.fill_null(True))
+        .when(chaotic & (area == data.AREA_LONG_CONTRACTION))
+        .then(pl.lit("long area contraction"))
+        .when(chaotic & (area == data.AREA_UNRESOLVED))
+        .then(pl.lit("area unresolved"))
+        .when(chaotic & (area == data.AREA_CLEAR) & beta.fill_null(True))
         .then(pl.lit("beta2 falling or missing"))
         .when(regime == data.PSEUDOHYPERBOLIC)
         .then(pl.lit("PH"))
@@ -114,13 +117,18 @@ def why_not_ph(horizon: int) -> pl.Expr:
 def chart_statistics(settings: dict) -> dict[str, pl.Expr]:
     """Build the chart expressions for the stored diagnostic values."""
     statistics = {}
-    for slot, fraction in enumerate(settings["area_margins"]):
-        final = pl.col(f"area_gap_final_{slot}")
-        prefix = pl.col(f"area_gap_prefix_{slot}")
-        statistics[f"log10 longest gap (slot {slot}, fraction {fraction:g})"] = (
-            final.log10()
+    for length in settings["area_windows"]:
+        final = pl.col(f"area_rate_min_final_{length}")
+        prefix = pl.col(f"area_rate_min_prefix_{length}")
+        statistics[f"min area rate (L = {length})"] = final
+        statistics[f"kept share of min area rate (L = {length})"] = (
+            pl.when(prefix > 0).then(final / prefix)
         )
-        statistics[f"gap growth (slot {slot}, fraction {fraction:g})"] = final - prefix
+        statistics[f"log10(1 + nonpositive windows) (L = {length})"] = (
+            (pl.col(f"area_nonpos_final_{length}") + 1).log10()
+        )
+    statistics["area drawdown"] = pl.col("area_drawdown_final")
+    statistics["drawdown growth"] = pl.col("area_drawdown_final") - pl.col("area_drawdown_prefix")
     le1, le2, le3 = (pl.col(name) for name in ("le1", "le2", "le3"))
     denominator = settings["sv_gap_product_steps"] * (le2 - le3)
     statistics.update(
@@ -136,29 +144,15 @@ def chart_statistics(settings: dict) -> dict[str, pl.Expr]:
     return statistics
 
 
-def record_gap(
-    area_increment: np.ndarray, eps: float
-) -> tuple[np.ndarray, tuple[int, int]]:
-    """Return D after each step and the bounds of the longest gap.
-
-    Bounds count completed steps. Zero is the initial record.
-    """
-    increments = np.asarray(area_increment, dtype=np.float64) - eps
-    curve = np.empty_like(increments)
-    distance = 0.0
-    previous = 0
-    longest = (0, 0)
-    for step, increment in enumerate(increments, start=1):
-        distance += increment
-        if distance > 0.0:
-            if step - previous > longest[1] - longest[0]:
-                longest = (previous, step)
-            previous = step
-            distance = 0.0
-        curve[step - 1] = distance
-    if len(increments) - previous > longest[1] - longest[0]:
-        longest = (previous, len(increments))
-    return curve, longest
+def drawdown(area_increment: np.ndarray) -> tuple[np.ndarray, tuple[int, int] | None]:
+    """Return drawdown after each step and the first deepest peak-to-trough interval."""
+    area = np.r_[0.0, np.cumsum(area_increment, dtype=np.float64)]
+    curve = np.maximum.accumulate(area) - area
+    if len(curve) <= 1 or curve.max() == 0:
+        return curve[1:], None
+    trough = int(np.argmax(curve))
+    peak = int(np.argmax(area[:trough + 1]))
+    return curve[1:], (peak, trough)
 
 
 def moving_mean(values: np.ndarray, length: int) -> np.ndarray:
@@ -227,9 +221,11 @@ def _checks(row: dict, labels: dict, settings: dict) -> list[tuple[str, str, str
     beta2, prefix = row["min_beta2"], row["min_beta2_prefix"]
     sine_prefix = math.sin(prefix) if prefix is not None else None
     ratio = math.sin(beta2) / sine_prefix if beta2 is not None and sine_prefix else None
-    margins = settings["area_margins"]
-    slot = margins.index(settings["area_margin_decide"])
-    growth = _difference(row[f"area_gap_final_{slot}"], row[f"area_gap_prefix_{slot}"])
+    long_window = settings["area_long_window"]
+    rate_window = settings["area_rate_window"]
+    prefix_rate = row[f"area_rate_min_prefix_{long_window}"]
+    final_rate = row[f"area_rate_min_final_{long_window}"]
+    kept = final_rate / prefix_rate if final_rate is not None and prefix_rate is not None and prefix_rate > 0 else None
     comparisons = [
         ("LE1 + LE2", area_rate, ">", 0, gt),
         ("LE3", le3, "<", 0, lt),
@@ -242,13 +238,9 @@ def _checks(row: dict, labels: dict, settings: dict) -> list[tuple[str, str, str
             settings["beta2_fall_ratio"],
             ge,
         ),
-        (
-            f"Gap growth (slot {slot}, fraction {margins[slot]:g})",
-            growth,
-            "<",
-            settings["area_drift_min"],
-            lt,
-        ),
+        (f"Nonpositive windows (L = {long_window})", row[f"area_nonpos_final_{long_window}"], "=", 0, lambda x, y: x == y),
+        (f"Min area rate (L = {rate_window})", row[f"area_rate_min_final_{rate_window}"], "≥", settings["area_rate_min"], ge),
+        (f"Kept share (L = {long_window})", kept, "≥", settings["area_keep_ratio"], ge),
     ]
     rows = [
         (name, f"{symbol} {_value(threshold)}", _check(value, threshold, compare))
@@ -258,20 +250,10 @@ def _checks(row: dict, labels: dict, settings: dict) -> list[tuple[str, str, str
         [
             ("n_steps", "", _value(row["n_steps"])),
             ("Regime", "", data.REGIME_NAMES[row["regime"]]),
-            ("area_drift", "", _value(row["area_drift"])),
+            ("area screen", "", data.AREA_SCREEN_NAMES.get(row["area_screen"], "not run")),
             ("beta2_unresolved", "", _value(row["beta2_unresolved"])),
         ]
     )
-    for slot, fraction in enumerate(margins):
-        prefix_gap = _value(row[f"area_gap_prefix_{slot}"])
-        final_gap = _value(row[f"area_gap_final_{slot}"])
-        rows.append(
-            (
-                f"Record gap (slot {slot}, fraction {fraction:g})",
-                "",
-                f"{prefix_gap} → {final_gap}",
-            )
-        )
     sv_final = row["sv_gap_min_final"]
     denominator = settings["sv_gap_product_steps"] * le_gap if le_gap is not None else 0
     normalized = (

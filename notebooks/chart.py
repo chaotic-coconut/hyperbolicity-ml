@@ -346,7 +346,8 @@ def _(detail, np):
 def _(config, detail, diagnostics, mo, ph_settings, plt, unresolved_angles):
     _steps = diagnostics["checkpoint_steps"][0].to_numpy()
     mo.stop(_steps.size == 0, mo.md("No checkpoints for this orbit."))
-    _fig, ((_le, _angles), (_gaps, _sv)) = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
+    _fig, ((_le, _angles), (_rates, _drawdown), (_sv, _empty)) = plt.subplots(3, 2, figsize=(11, 10), sharex=True)
+    _empty.set_visible(False)
 
     # LE2 needs its own scale. The other exponents share the left scale.
     _le2 = _le.twinx()
@@ -372,21 +373,21 @@ def _(config, detail, diagnostics, mo, ph_settings, plt, unresolved_angles):
     _angles.set_ylabel("Minimum angle (rad)")
     _angles.legend()
 
-    for _slot, _fraction in enumerate(ph_settings["area_margins"]):
-        _values = diagnostics[f"checkpoint_area_gap_{_slot}"][0]
-        if _values is not None:
-            _gaps.plot(_steps, _values, ".-", label=f"slot {_slot}, fraction {_fraction:g}")
-    _gaps.set_ylabel("Longest record gap (steps)")
-    if _gaps.lines:
-        _gaps.legend()
+    for _length in ph_settings["area_windows"]:
+        _rates.plot(_steps, diagnostics[f"checkpoint_area_rate_min_{_length}"][0], ".-", label=f"L = {_length}")
+    _rates.axhline(ph_settings["area_rate_min"], color="gray", ls="--", label="area_rate_min")
+    _rates.set_ylabel("Minimum area rate per step")
+    _rates.legend()
+    _drawdown.plot(_steps, diagnostics["checkpoint_area_drawdown"][0], ".-")
+    _drawdown.set_ylabel("Area drawdown")
     _sv.plot(_steps, diagnostics["checkpoint_sv_gap_min"][0], ".-")
     _sv.set_ylabel("Minimum singular-value gap")
 
     # The dashed line marks the prefix used by the uniformity checks.
-    for _ax in (_le, _angles, _gaps, _sv):
+    for _ax in (_le, _angles, _rates, _drawdown, _sv):
         _ax.set_xscale("log")
         _ax.axvline(detail["n_steps"][0] / 10, color="gray", ls="--", lw=0.8)
-    for _ax in (_gaps, _sv):
+    for _ax in (_rates, _drawdown, _sv):
         _ax.set_xlabel("Measured steps")
     _fig.suptitle("Convergence at checkpoints")
     _fig.tight_layout()
@@ -395,8 +396,50 @@ def _(config, detail, diagnostics, mo, ph_settings, plt, unresolved_angles):
 
 
 @app.cell
+def _(detail, diagnostics, mo, np, ph_settings, plt):
+    _steps = diagnostics["checkpoint_steps"][0].to_numpy()
+    mo.stop(_steps.size == 0, mo.md("No checkpoints for this orbit."))
+    _lengths = ph_settings["area_windows"]
+    _prefix_step = detail["n_steps"][0] // 10
+    _prefix = np.flatnonzero(_steps == _prefix_step)
+    _fig, (_area_ax, _gap_ax) = plt.subplots(1, 2, figsize=(11, 4))
+    _violations = False
+    for _length in _lengths:
+        _area = np.asarray(diagnostics[f"checkpoint_area_rate_min_{_length}"][0])
+        _sv_area = np.asarray(diagnostics[f"checkpoint_sv_area_rate_min_{_length}"][0])
+        _violations |= bool(np.any(_area > _sv_area + 1e-9))
+    for _index, _style, _label in ((-1, "-", "last"),
+                                    (int(_prefix[0]) if _prefix.size else None, ":", "prefix")):
+        if _index is None:
+            continue
+        for _ax, _column, _name, _color in (
+            (_area_ax, "checkpoint_area_rate_min", "E^cu", "C0"),
+            (_area_ax, "checkpoint_sv_area_rate_min", "singular-value area", "C1"),
+            (_gap_ax, "checkpoint_sv_gap_rate_min", "singular-value gap", "C2"),
+        ):
+            _values = [diagnostics[f"{_column}_{length}"][0][_index] for length in _lengths]
+            _ax.plot(_lengths, _values, marker="o", ls=_style, color=_color, label=f"{_name}, {_label}")
+    _area_ax.axhline(0, color="gray", lw=0.8)
+    _area_ax.axhline(ph_settings["area_rate_min"], color="gray", ls="--", label="area_rate_min")
+    if detail["le2"][0] is not None and detail["le3"][0] is not None:
+        _gap_ax.axhline(detail["le2"][0] - detail["le3"][0], color="gray", ls="--", label="LE2 - LE3")
+    for _ax in (_area_ax, _gap_ax):
+        _ax.set_xscale("log")
+        _ax.set_xlabel("Window length L")
+        _ax.legend()
+    _area_ax.set_ylabel("Minimum area rate")
+    _gap_ax.set_ylabel("Minimum singular-value gap rate")
+    _fig.suptitle("Lower edge against window length")
+    _fig.tight_layout()
+    _note = mo.md("The E^cu curve tests (V). The singular-value area curve uses the most expanded plane and is never below it. With domination, the two differ by a bounded amount. A positive ln(s2/s3) / L that stays flat as L grows is the domination criterion.")
+    _warning = mo.callout(mo.md("E^cu minimum exceeds the singular-value area minimum. This indicates a bug."), kind="warn") if _violations else None
+    mo.vstack([_fig, _note, *([_warning] if _violations else [])])
+    return
+
+
+@app.cell
 def _(mo):
-    _zoom_label = "around the longest gap in the saved window"
+    _zoom_label = "around the deepest drawdown in the saved window"
     window_view = mo.ui.dropdown(
         [_zoom_label, "full window"],
         value=_zoom_label,
@@ -418,20 +461,11 @@ def _(
     mo.stop(_area.size == 0, mo.md("No window diagnostics for this orbit."))
     _steps = np.arange(_area.size)
     _length = ph_settings["sv_gap_product_steps"]
-    _margins = ph_settings["area_margins"]
-    _records = {}
-    for _slot in range(len(_margins)):
-        _eps = detail[f"area_eps_{_slot}"][0]
-        if _eps is not None:
-            _records[_slot] = point.record_gap(_area, _eps)
-
-    _zoom = window_view.value == "around the longest gap in the saved window"
-    _deciding_slot = _margins.index(ph_settings["area_margin_decide"])
-    _deciding = _records.get(_deciding_slot)
+    _drawdowns, _deepest = point.drawdown(_area)
+    _zoom = window_view.value == "around the deepest drawdown in the saved window"
     _limits = None
-    if _zoom and _deciding is not None:
-        _start, _end = _deciding[1]
-        # The gap covers step indices start through end - 1.
+    if _zoom and _deepest is not None:
+        _start, _end = _deepest
         _centre = (_start + _end - 1) / 2
         _half_width = window_half_width.value or 300
         _limits = (max(0, _centre - _half_width), min(_area.size, _centre + _half_width))
@@ -450,18 +484,10 @@ def _(
             ax.plot(steps[shown], values[shown], color=color, linestyle=linestyle, lw=0.8, label=label)
 
     _fig, ((_distance, _angles), (_rate, _sv)) = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
-    for _slot, (_d, (_start, _end)) in _records.items():
-        _color = f"C{_slot % 10}"
-        _draw(
-            _distance, _steps, _d, color=_color,
-            label=f"slot {_slot}, fraction {_margins[_slot]:g}",
-        )
-        _distance.axvspan(
-            _start - 0.5, _end - 0.5, color=_color, alpha=0.35, zorder=3
-        )
-    _distance.set_ylabel("D (log area from record)")
-    if _records:
-        _distance.legend()
+    _draw(_distance, _steps, _drawdowns)
+    if _deepest is not None:
+        _distance.axvspan(_deepest[0] - 0.5, _deepest[1] - 0.5, color="C0", alpha=0.35)
+    _distance.set_ylabel("Drawdown D")
 
     for _angle, _color in (("beta1", "C0"), ("beta2", "C1")):
         _sine = diagnostics[f"sin_{_angle}"][0].to_numpy()
@@ -478,6 +504,10 @@ def _(
 
     if _length:
         _draw(_rate, _steps, point.moving_mean(_area, _length), label=f"{_length}-step mean")
+    _long = ph_settings["area_long_window"]
+    _argmin = diagnostics[f"area_rate_argmin_{_long}"][0]
+    if _argmin is not None and _long <= _argmin <= _area.size:
+        _rate.axvspan(_argmin - _long - 0.5, _argmin - 0.5, color="C1", alpha=0.25, label=f"minimum L = {_long}")
     _rate.axhline(detail["le1"][0] + detail["le2"][0], color="gray", ls="--", label="LE1 + LE2")
     _rate.set_ylabel("Log-area growth per step")
     _rate.legend()
@@ -496,16 +526,11 @@ def _(
     for _ax in (_rate, _sv):
         _ax.set_xlabel("Step index")
     _distance.set_xlim(_limits if _limits is not None else (0, _area.size))
-    _saved_gap = _deciding[1][1] - _deciding[1][0] if _deciding is not None else None
-    _full_gap = detail[f"area_gap_final_{_deciding_slot}"][0]
-    _saved_label = "not run" if _saved_gap is None else f"{_saved_gap} steps"
-    _full_label = "not run" if _full_gap is None else f"{_full_gap} steps"
-    _title = (
-        "Window diagnostics\n"
-        f"Longest gap in deciding slot ({_saved_label} in saved window, {_full_label} in full run)"
-    )
-    if _zoom and _deciding is None:
-        _title += "\nNo record gap for the deciding slot. Showing the full window."
+    _full = detail["area_drawdown_final"][0]
+    _full_label = "not run" if _full is None else f"{_full:.6g}"
+    _title = f"Window diagnostics\nDeepest drawdown: {_drawdowns.max():.6g} saved, {_full_label} full run"
+    if _zoom and _deepest is None:
+        _title += "\nNo drawdown in the saved window. Showing the full window."
     _fig.suptitle(_title)
     _fig.tight_layout()
     _fig
