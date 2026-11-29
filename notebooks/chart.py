@@ -6,54 +6,64 @@ app = marimo.App(width="medium")
 
 @app.cell
 def _():
-    import os
-    import subprocess
-    import tempfile
-    from pathlib import Path
+    # marimo turns every cell into a function. The names a cell returns can be used by
+    # other cells; names starting with _ stay private to their cell.
+    from subprocess import CalledProcessError
 
     import marimo as mo
-    import numpy as np
-    import polars as pl
     import matplotlib.pyplot as plt
+    import numpy as np
     import plotly.graph_objects as go
-    from matplotlib.colors import ListedColormap
-    from matplotlib.patches import Patch
+    import polars as pl
+    from matplotlib.colors import ListedColormap  # a colour map from a fixed list of colours
+    from matplotlib.patches import Patch  # coloured squares for the legend
 
-    from hyperbolicity_ml import data
+    from hyperbolicity_ml import data, point
 
     return (
+        CalledProcessError,
         ListedColormap,
         Patch,
-        Path,
         data,
         go,
         mo,
         np,
-        os,
         pl,
         plt,
-        subprocess,
-        tempfile,
+        point,
     )
 
 
 @app.cell
-def _(data, mo):
+def _(mo):
+    # A button: a click reruns every cell that uses it (here, the run list below).
+    reload_runs = mo.ui.button(label="reload run list")
+    return (reload_runs,)
+
+
+@app.cell
+def _(data, mo, reload_runs):
+    # A dropdown with the runs found under $HENON_DATA. The list is read when this cell runs,
+    # so a run that finished after the notebook started appears after a click on "reload run list".
+    # It starts at charts/quad_b07 if that run exists, otherwise at the first run in the list
+    # (a reload also resets the choice to that).
+    reload_runs  # naming the button here is what makes a click rerun this cell
     _runs = data.list_runs()
     run_choice = mo.ui.dropdown(
-        _runs, value="quad_1e7" if "quad_1e7" in _runs else _runs[0], label="run"
+        _runs, value="charts/quad_b07" if "charts/quad_b07" in _runs else _runs[0], label="run"
     )
-    run_choice
+    mo.hstack([run_choice, reload_runs], justify="start")  # side by side
     return (run_choice,)
 
 
 @app.cell
 def _(data, mo, run_choice):
-    run = data.run_dir(run_choice.value)
-    meta = data.load_metadata(run)
-    config = data.load_config(run)
-    points = data.load_points(run)
-    gx, gy = config["grid"]["x"], config["grid"]["y"]
+    # Load the chosen run.
+    run = data.run_dir(run_choice.value)  # the run's folder
+    meta = data.load_metadata(run)  # git hash, compiler, build type, ...
+    config = data.load_config(run)  # the run's config.toml as a dict
+    points = data.load_points(run)  # one row per orbit
+    gx, gy = config["grid"]["x"], config["grid"]["y"]  # the two axes: name, min, max, n
     mo.md(
         f"**{run_choice.value}**: {points.height} orbits, git {meta['git_hash']}, "
         f"{meta['compiler']}, {meta['build_type']}"
@@ -63,6 +73,8 @@ def _(data, mo, run_choice):
 
 @app.cell
 def _(data, pl, points):
+    # How many orbits got each label. replace_strict turns the codes 0..4 into names
+    # from data.REGIME_NAMES ("strict": an unknown code is an error, not kept silently).
     points.group_by("regime").len().sort("regime").with_columns(
         pl.col("regime")
         .replace_strict(data.REGIME_NAMES, return_dtype=pl.String)
@@ -72,49 +84,102 @@ def _(data, pl, points):
 
 
 @app.cell
-def _(config, data, gx, gy, np, pl, points):
-    # 0 escaped, 1 LE1 < 0, 2 LE1 = 0, 3 chaotic (incl. hyperbolic), 4 pseudohyperbolic
-    _le_zero = config["labels"]["le_zero"]
-    _classes = points.filter(pl.col("attempt") == 0).select(
-        "i",
-        "j",
-        pl.when(pl.col("regime") == data.ESCAPED)
-        .then(0)
-        .when(pl.col("regime") == data.REGULAR)
-        .then(pl.when(pl.col("le1") < -_le_zero).then(1).otherwise(2))
-        .when(pl.col("regime") == data.PSEUDOHYPERBOLIC)
-        .then(4)
-        .otherwise(3)
-        .alias("c"),
+def _(config, meta, mo, point):
+    ph_settings = point.ph_checks(meta)
+    horizon = point.label_horizon(config)
+    statistics = point.chart_statistics(ph_settings)
+    colour_by = mo.ui.dropdown(
+        ["regime", "why not PH", *statistics], value="regime", label="colour by"
     )
-    grid = np.zeros((gy["n"], gx["n"]), dtype=np.int8)
-    grid[_classes["j"].to_numpy(), _classes["i"].to_numpy()] = _classes["c"].to_numpy()
-    dx = (gx["max"] - gx["min"]) / (gx["n"] - 1)  # pixel size
-    dy = (gy["max"] - gy["min"]) / (gy["n"] - 1)
-    return dx, dy, grid
+    colour_by
+    return colour_by, horizon, ph_settings, statistics
 
 
 @app.cell
-def _(ListedColormap, Patch, config, dx, dy, grid, gx, gy, meta, mo, plt):
-    cmap = ListedColormap(["white", "#2ca02c", "#4fc3f7", "#ffd400", "#d62728"])
-    _names = [
-        "escaped",
-        r"$\Lambda_1 < 0$",
-        r"$\Lambda_1 = 0$",
-        r"$\Lambda_1 > 0$",
-        r"$\Lambda_1 > 0$, PH",
-    ]
+def _(colour_by, config, data, gx, gy, horizon, np, pl, point, points, statistics):
+    # The colour class of every pixel, for the picture:
+    #   0 escaped
+    #   1 regular, LE1 < 0 (a stable cycle)
+    #   2 regular, LE1 = 0 (a torus)
+    #   3 chaotic (hyperbolic included)
+    #   4 pseudohyperbolic
+    # Only attempt 0 is used, so there is one orbit per pixel.
+    _le_zero = config["labels"]["le_zero"]  # |LE| below this counts as 0
+    _regime = pl.col("regime")
+    # pl.when(...).then(...) is if / elif / else for a whole column: the first true condition wins.
+    _class = (
+        pl.when(_regime == data.ESCAPED).then(0)
+        .when((_regime == data.REGULAR) & (pl.col("le1") < -_le_zero)).then(1)
+        .when(_regime == data.REGULAR).then(2)
+        .when(_regime == data.PSEUDOHYPERBOLIC).then(4)
+        .otherwise(3)
+    )
+    _mode = colour_by.value
+    colour_names = ()
+    pixels = points.filter(pl.col("attempt") == 0)
+    if _mode == "regime":
+        colour_names = (
+            "escaped",
+            r"$\Lambda_1 < 0$",
+            r"$\Lambda_1 = 0$",
+            r"$\Lambda_1 > 0$",
+            r"$\Lambda_1 > 0$, PH",
+        )
+        _values = _class
+    elif _mode == "why not PH":
+        colour_names = point.WHY_NOT_PH
+        _values = point.why_not_ph(horizon).replace_strict(
+            {name: index for index, name in enumerate(colour_names)},
+            return_dtype=pl.Int8,
+        )
+    else:
+        # Only chaotic and PH pixels enter the statistics and their colour limits.
+        _values = pl.when(_regime.is_in([data.CHAOTIC, data.PSEUDOHYPERBOLIC])).then(
+            statistics[_mode]
+        )
+    _colours = pixels.select(_values.cast(pl.Float64)).to_series().to_numpy()
+    # Grid rows are j and columns are i. NaN draws as grey.
+    grid = np.full((gy["n"], gx["n"]), 0.0 if _mode == "regime" else np.nan)
+    grid[pixels["j"].to_numpy(), pixels["i"].to_numpy()] = np.where(
+        np.isfinite(_colours), _colours, np.nan
+    )
+    dx = (gx["max"] - gx["min"]) / (gx["n"] - 1)  # pixel size along x
+    dy = (gy["max"] - gy["min"]) / (gy["n"] - 1)  # pixel size along y
+    return colour_names, dx, dy, grid, pixels
+
+
+@app.cell
+def _(
+    ListedColormap, Patch, colour_by, colour_names, config, dx, dy,
+    grid, gx, gy, horizon, meta, mo, np, plt,
+):
+    _grey = "#d0d0d0"
+    if colour_names:
+        _colours = (
+            ["white", "#2ca02c", "#4fc3f7", "#ffd400", "#d62728"]
+            if colour_by.value == "regime"
+            else ["white", "#2ca02c", "#f2ca19", "#e28632", "#9467bd", "#2679b2", "#d62728", "#212121"]
+        )
+        _cmap = ListedColormap(_colours).with_extremes(bad=_grey)
+        _vmin, _vmax = -0.5, len(colour_names) - 0.5
+    else:
+        _cmap = plt.get_cmap("viridis").with_extremes(bad=_grey)
+        _finite = grid[np.isfinite(grid)]
+        _vmin, _vmax = np.percentile(_finite, [1, 99]) if _finite.size else (0, 1)
+    # Axis names in LaTeX; a name not in this dict is shown as it is.
     _tex = {"M1": r"$M_1$", "M2": r"$M_2$", "A": r"$A$", "C": r"$C$"}
 
-    fig, ax = plt.subplots(figsize=(7, 6))
-    ax.imshow(
+    _fig, _ax = plt.subplots(figsize=(7, 6))
+    chart_image = _ax.imshow(
         grid,
-        origin="lower",
-        cmap=cmap,
-        vmin=-0.5,
-        vmax=4.5,
-        interpolation="nearest",
-        aspect="auto",
+        origin="lower",  # row 0 at the bottom, like a y axis
+        cmap=_cmap,
+        vmin=_vmin,
+        vmax=_vmax,
+        interpolation="nearest",  # sharp pixels, no smoothing
+        aspect="auto",  # fill the figure; pixels need not be square
+        # Axis coordinates of the picture's edges. Pixel centres sit at the grid values,
+        # so the edges are half a pixel further out.
         extent=[
             gx["min"] - dx / 2,
             gx["max"] + dx / 2,
@@ -122,33 +187,42 @@ def _(ListedColormap, Patch, config, dx, dy, grid, gx, gy, meta, mo, plt):
             gy["max"] + dy / 2,
         ],
     )
-    ax.set_xlabel(_tex.get(gx["name"], gx["name"]))
-    ax.set_ylabel(_tex.get(gy["name"], gy["name"]))
-    ax.set_title(
-        f"B = {config['map']['B']}, confirm {config['labels']['confirm_steps']:.0e}, git {meta['git_hash']}"
+    _ax.set_xlabel(_tex.get(gx["name"], gx["name"]))
+    _ax.set_ylabel(_tex.get(gy["name"], gy["name"]))
+    _ax.set_title(
+        f"B = {config['map']['B']}, H = {horizon:.0e}, git {meta['git_hash']}"
     )
-    ax.legend(
-        handles=[
-            Patch(facecolor=cmap(k), edgecolor="black", label=n)
-            for k, n in enumerate(_names)
-        ],
-        loc="upper right",
-    )
-    chart = mo.ui.matplotlib(ax, debounce=True)
+    if colour_names:
+        _handles = [
+            Patch(facecolor=_cmap(k), edgecolor="black", label=name)
+            for k, name in enumerate(colour_names)
+        ]
+        if colour_by.value == "why not PH" and np.isnan(grid).any():
+            _handles.append(Patch(facecolor=_grey, edgecolor="black", label="no matching class"))
+        _ax.legend(handles=_handles, loc="upper right")
+    else:
+        _fig.colorbar(chart_image, ax=_ax, label=colour_by.value)
+    # Make the plot selectable: drag a box, and the box arrives in chart.value.
+    # debounce=True sends the box when you release the mouse, not all the time while dragging.
+    chart = mo.ui.matplotlib(_ax, debounce=True)
     chart
-    return chart, cmap
+    return chart, chart_image
 
 
 @app.cell
-def _(chart, gx, gy, mo, pl, points):
+def _(chart, gx, gy, mo, pixels, pl):
+    # Wait until a box is drawn; mo.stop ends the cell here and shows the message.
     mo.stop(not chart.value, mo.md("Drag a small box on the chart to pick a point."))
+    # get_mask gives True for every point inside the box; keep those rows.
     _mask = chart.value.get_mask(
-        points[gx["name"]].to_numpy(), points[gy["name"]].to_numpy()
+        pixels[gx["name"]].to_numpy(), pixels[gy["name"]].to_numpy()
     )
-    _sel = points.filter(pl.Series(_mask))
+    _sel = pixels.filter(pl.Series(_mask))
     mo.stop(
         _sel.height == 0, mo.md("No pixel inside the box; drag a slightly larger one.")
     )
+    # Several pixels can be inside the box. Take the one closest to their middle:
+    # sort by the squared distance from the average (i, j) and keep the first row.
     pick = _sel.sort(
         (pl.col("i") - pl.col("i").mean()) ** 2
         + (pl.col("j") - pl.col("j").mean()) ** 2
@@ -158,19 +232,22 @@ def _(chart, gx, gy, mo, pl, points):
 
 
 @app.cell
-def _(cmap, dx, dy, grid, gx, gy, pick, plt):
-    _i0, _j0, _r = int(pick["i"][0]), int(pick["j"][0]), 40  # _r: half-width in pixels
+def _(chart_image, dx, dy, grid, gx, gy, pick, plt):
+    # Zoom: the pixels within 40 of the pick in each direction, with a black cross on the pick.
+    _i0, _j0 = int(pick["i"][0]), int(pick["j"][0])  # the picked pixel
+    _r = 40  # half-width of the zoom, in pixels
+    # Index ranges of the zoom, cut off at the edges of the chart.
     _ilo, _ihi = max(_i0 - _r, 0), min(_i0 + _r + 1, grid.shape[1])
     _jlo, _jhi = max(_j0 - _r, 0), min(_j0 + _r + 1, grid.shape[0])
     fig_z, ax_z = plt.subplots(figsize=(4, 4))
     ax_z.imshow(
-        grid[_jlo:_jhi, _ilo:_ihi],
+        grid[_jlo:_jhi, _ilo:_ihi],  # the piece of the picture
         origin="lower",
-        cmap=cmap,
-        vmin=-0.5,
-        vmax=4.5,
+        cmap=chart_image.get_cmap(),
+        norm=chart_image.norm,
         interpolation="nearest",
         aspect="auto",
+        # Axis coordinates of the piece's edges: pixel _ilo starts half a pixel left of its centre, etc.
         extent=[
             gx["min"] + (_ilo - 0.5) * dx,
             gx["min"] + (_ihi - 0.5) * dx,
@@ -185,81 +262,205 @@ def _(cmap, dx, dy, grid, gx, gy, pick, plt):
 
 
 @app.cell
-def _(mo):
+def _(horizon, mo, pick):
+    # The stored length repeats the generator's last run for this orbit.
+    _stored = "stored length (reproduces the label)"
     angle_steps = mo.ui.dropdown(
-        {"1e6 (fast)": 1_000_000, "1e7 (paper)": 10_000_000},
-        value="1e6 (fast)",
+        {
+            _stored: int(pick["n_steps"][0]),
+            "1e6": 1_000_000,
+            f"H = {horizon:,} (checks for PH and hyperbolic pilot labels)": horizon,
+        },
+        value=_stored,
         label="orbit length",
     )
     orbit_points = mo.ui.dropdown(
         {"1e4": 10_000, "1e5": 100_000}, value="1e5", label="points in 3D"
     )
-    mo.hstack([angle_steps, orbit_points], justify="start")
+    mo.hstack([angle_steps, orbit_points], justify="start")  # side by side
     return angle_steps, orbit_points
 
 
 @app.cell
-def _(
-    Path,
-    angle_steps,
-    mo,
-    orbit_points,
-    os,
-    pick,
-    pl,
-    run,
-    subprocess,
-    tempfile,
-):
-    bins = 200
-    point_dir = Path(tempfile.gettempdir()) / "henon_point"
-    _i, _j, _a = (int(pick[c][0]) for c in ("i", "j", "attempt"))
-    _proc = subprocess.run(
-        [
-            Path(os.environ["HENON_BIN"]) / "henon_point",
-            run,
-            str(_i),
-            str(_j),
-            str(_a),
-            str(angle_steps.value),
-            str(orbit_points.value),
-            str(bins),
-            point_dir,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    mo.stop(
-        _proc.returncode != 0, mo.md(f"henon_point failed:\n\n```\n{_proc.stderr}\n```")
-    )
-    detail = pl.read_parquet(point_dir / "points.parquet")
-    orbit = pl.read_parquet(point_dir / "windows.parquet")
-    mo.vstack(
-        [
-            mo.md("**Stored in the run**"),
-            pick,
-            mo.md(f"**Recomputed over {angle_steps.value:.0e} steps**"),
-            detail.drop("beta1_hist", "beta2_hist"),
-            mo.md(f"`{_proc.stderr.strip()}`") if _proc.stderr else mo.md(""),
-        ]
-    )
-    return bins, detail, orbit
+def _(CalledProcessError, angle_steps, mo, orbit_points, pick, point, run):
+    bins = 200  # histogram bins for log10(sin beta)
+    # The saved window fits inside the requested measurement length.
+    _i = int(pick["i"][0])
+    _j = int(pick["j"][0])
+    _a = int(pick["attempt"][0])
+    try:
+        _result = point.run_point(
+            run, _i, _j, _a, angle_steps.value, min(orbit_points.value, angle_steps.value), bins
+        )
+    except (CalledProcessError, KeyError, OSError) as _error:
+        _message = getattr(_error, "stderr", None) or str(_error)
+        mo.stop(True, mo.md(f"henon_point failed\n\n```text\n{_message}\n```"))
+    detail = _result.points
+    orbit = _result.windows
+    diagnostics = _result.diagnostics
+    mo.md(f"```text\n{_result.stderr.strip()}\n```") if _result.stderr else None
+    return bins, detail, diagnostics, orbit
 
 
 @app.cell
-def _(go, gx, gy, mo, orbit, pick):
+def _(config, detail, mo, ph_settings, pick, point):
+    # The comparisons show the measured values. The flags say which checks ran.
+    _rows = point.check_rows(
+        pick.row(0, named=True), detail.row(0, named=True), config["labels"], ph_settings
+    )
+    _table = [
+        "| Check or value | Threshold | Stored | Recomputed |",
+        "| --- | --- | --- | --- |",
+        *("| " + " | ".join(row) + " |" for row in _rows),
+    ]
+    mo.md("### PH checks\n\n" + "\n".join(_table))
+    return
+
+
+@app.cell
+def _(config, detail, diagnostics, mo, ph_settings, plt):
+    _steps = diagnostics["checkpoint_steps"][0].to_numpy()
+    mo.stop(_steps.size == 0, mo.md("No checkpoints for this orbit."))
+    _fig, ((_le, _angles), (_gaps, _sv)) = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
+
+    # LE2 needs its own scale. The other exponents share the left scale.
+    _le2 = _le.twinx()
+    _lines = [
+        *_le.plot(_steps, diagnostics["checkpoint_le1"][0], ".-", label="LE1"),
+        *_le.plot(_steps, diagnostics["checkpoint_le3"][0], ".-", label="LE3"),
+        *_le2.plot(_steps, diagnostics["checkpoint_le2"][0], ".-", color="C2", label="LE2"),
+    ]
+    _le.set_ylabel("LE1 and LE3")
+    _le2.set_ylabel("LE2", color="C2")
+    _le.legend(handles=_lines)
+
+    for _angle in ("beta1", "beta2"):
+        _angles.plot(_steps, diagnostics[f"checkpoint_min_{_angle}"][0], ".-", label=_angle)
+    _angles.axhline(config["labels"]["beta_min"], color="gray", ls="--", label="beta_min")
+    _angles.set_yscale("log")
+    _angles.set_ylabel("Minimum angle (rad)")
+    _angles.legend()
+
+    for _slot, _fraction in enumerate(ph_settings["area_margins"]):
+        _values = diagnostics[f"checkpoint_area_gap_{_slot}"][0]
+        if _values is not None:
+            _gaps.plot(_steps, _values, ".-", label=f"slot {_slot}, fraction {_fraction:g}")
+    _gaps.set_ylabel("Longest record gap (steps)")
+    if _gaps.lines:
+        _gaps.legend()
+    _sv.plot(_steps, diagnostics["checkpoint_sv_gap_min"][0], ".-")
+    _sv.set_ylabel("Minimum singular-value gap")
+
+    # The dashed line marks the prefix used by the uniformity checks.
+    for _ax in (_le, _angles, _gaps, _sv):
+        _ax.set_xscale("log")
+        _ax.axvline(detail["n_steps"][0] / 10, color="gray", ls="--", lw=0.8)
+    for _ax in (_gaps, _sv):
+        _ax.set_xlabel("Measured steps")
+    _fig.suptitle("Convergence at checkpoints")
+    _fig.tight_layout()
+    _fig
+    return
+
+
+@app.cell
+def _(detail, diagnostics, mo, np, ph_settings, plt, point):
+    _area = diagnostics["area_increment"][0].to_numpy()
+    mo.stop(_area.size == 0, mo.md("No window diagnostics for this orbit."))
+    _steps = np.arange(_area.size)
+    _length = ph_settings["sv_gap_product_steps"]
+    _fig, ((_distance, _angles), (_rate, _sv)) = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
+    for _slot, _fraction in enumerate(ph_settings["area_margins"]):
+        _eps = detail[f"area_eps_{_slot}"][0]
+        if _eps is not None:
+            _d, (_start, _end) = point.record_gap(_area, _eps)
+            (_line,) = _distance.plot(
+                _steps, _d, lw=0.5, alpha=0.55, label=f"slot {_slot}, fraction {_fraction:g}"
+            )
+            # Gap bounds count completed steps. The first step has index zero.
+            _distance.axvspan(
+                _start - 0.5, _end - 0.5, color=_line.get_color(), alpha=0.35, zorder=3
+            )
+    _distance.set_ylabel("D (log area from record)")
+    if _distance.lines:
+        _distance.legend()
+
+    for _angle in ("beta1", "beta2"):
+        _sine = diagnostics[f"sin_{_angle}"][0].to_numpy()
+        _angles.plot(_steps, np.where(_sine > 0, _sine, np.nan), label=f"sin {_angle}")
+    _angles.set_yscale("log")
+    _angles.set_ylabel("Sine of angle")
+    _angles.legend()
+
+    if _length:
+        _rate.plot(_steps, point.moving_mean(_area, _length), label=f"{_length}-step mean")
+    _rate.axhline(detail["le1"][0] + detail["le2"][0], color="gray", ls="--", label="LE1 + LE2")
+    _rate.set_ylabel("Log-area growth per step")
+    _rate.legend()
+
+    _blocks = diagnostics["sv_gap_blocks"][0].to_numpy()
+    _centres = (np.arange(_blocks.size) + 0.5) * _length
+    _sv.plot(_centres, _blocks)
+    _sv.set_ylabel("Singular-value gap per block")
+    for _ax in (_rate, _sv):
+        _ax.set_xlabel("Step index")
+    _fig.suptitle("Window diagnostics")
+    _fig.tight_layout()
+    _fig
+    return
+
+
+@app.cell
+def _(mo, orbit):
+    mo.stop(orbit.height == 0)
+    orbit_colour = mo.ui.dropdown(
+        ["none", "log10 sin_beta2", "log10 sin_beta1", "local area rate", "local stretch"],
+        value="none",
+        label="colour orbit by",
+    )
+    orbit_colour
+    return (orbit_colour,)
+
+
+@app.cell
+def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point):
     mo.stop(orbit.height == 0, mo.md("This orbit escapes; nothing to draw."))
     _z = orbit["series"][0].to_numpy()
+    _indices = np.arange(max(0, _z.size - 2))
+    _mode = orbit_colour.value
+    _marker = {"size": 0.5, "color": "blue", "opacity": 0.4}
+    if _mode != "none":
+        _signal = {
+            "log10 sin_beta2": "sin_beta2",
+            "log10 sin_beta1": "sin_beta1",
+            "local area rate": "area_increment",
+            "local stretch": "stretch_u",
+        }[_mode]
+        _values = diagnostics[_signal][0].to_numpy()
+        if _signal.startswith("sin_"):
+            _values = point.log_positive(_values)
+        else:
+            _values = point.moving_mean(_values, 30)
+        # Point m uses three saved z values and belongs to the state after m + 3 steps.
+        _values = _values[3 : 3 + _indices.size]
+        _has_value = np.isfinite(_values)
+        _indices = _indices[:_values.size][_has_value]
+        _marker.update(
+            color=_values[_has_value], colorscale="Viridis", showscale=True,
+            colorbar={"title": _mode},
+        )
+    mo.stop(_indices.size == 0, mo.md("No points with this orbit colour."))
     fig3d = go.Figure(
         go.Scatter3d(
-            x=_z[:-2],
-            y=_z[1:-1],
-            z=_z[2:],
+            x=_z[_indices],
+            y=_z[_indices + 1],
+            z=_z[_indices + 2],
             mode="markers",
-            marker=dict(size=0.5, color="blue", opacity=0.4),
+            marker=_marker,
         )
     )
     fig3d.update_layout(
+        # aspectmode="data": the same scale on all three axes, so the shape is not distorted.
         scene=dict(
             xaxis_title="x", yaxis_title="y", zaxis_title="z", aspectmode="data"
         ),
@@ -273,26 +474,30 @@ def _(go, gx, gy, mo, orbit, pick):
 
 @app.cell
 def _(bins, config, detail, mo, np, orbit, plt):
+    # How small the angles get along the recomputed orbit.
+    # Left: the histogram of log10(sin beta), as the fraction of steps per bin.
+    # Right: F(x), the fraction of steps with log10(sin beta) below x.
     mo.stop(orbit.height == 0)
-    _edges = np.linspace(-10, 0, bins + 1)  # the log_histogram range in analysis.hpp
+    _edges = np.linspace(-10, 0, bins + 1)  # bin edges: the log_histogram range in analysis.hpp
     fig_h, (ax_h, ax_c) = plt.subplots(1, 2, figsize=(11, 3.5))
     for _name, _label, _color in (
         ("beta1", r"$\beta_1$: $E^u$ vs $E^{cs}$", "C0"),
         ("beta2", r"$\beta_2$: $E^{cu}$ vs $E^{ss}$", "C1"),
     ):
-        _counts = detail[f"{_name}_hist"][0].to_numpy()
-        _below = detail[f"{_name}_below"][0]
-        _total = _counts.sum() + _below
+        _counts = detail[f"{_name}_hist"][0].to_numpy()  # steps per bin
+        _below = detail[f"{_name}_below"][0]  # steps with sin beta < 1e-10, left of the first bin
+        _total = _counts.sum() + _below  # all steps
         if _total == 0:
             continue  # angle dropped: its Lyapunov gap is unresolved
-        ax_h.stairs(_counts / _total, _edges, color=_color, label=_label)
-        _cdf = (
-            _below + np.cumsum(_counts)
-        ) / _total  # fraction below each right bin edge
+        ax_h.stairs(_counts / _total, _edges, color=_color, label=_label)  # a histogram from counts and edges
+        # Fraction of steps below each right bin edge: the steps below 1e-10, plus a running sum.
+        _cdf = (_below + np.cumsum(_counts)) / _total
         ax_c.step(_edges[1:], _cdf, where="post", color=_color, label=_label)
+    # Reference line F = sin beta: a straight line of slope 1 on these log-log axes.
     _u = np.array([-6.0, -1.0])
-    ax_c.plot(_u, 0.1 * 10.0 ** (_u + 1), "k:", lw=0.8, label="slope 1")
+    ax_c.plot(_u, 10.0**_u, "k:", lw=0.8, label="slope 1")
     for _ax in (ax_h, ax_c):
+        # Dashed line: the PH threshold beta_min from the config.
         _ax.axvline(
             np.log10(np.sin(config["labels"]["beta_min"])),
             color="gray",
