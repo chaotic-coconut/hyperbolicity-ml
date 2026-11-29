@@ -11,9 +11,11 @@ checks passed. An orbit that passes the PH rule but fails a check, or
 has no check result, is regime 2.
 """
 
+import json
 import os
 import tomllib
 from collections.abc import Iterator
+from hashlib import blake2b
 from pathlib import Path
 
 import numpy as np
@@ -67,6 +69,16 @@ def load_config(run: str | Path) -> dict:
     return tomllib.loads(load_metadata(run)["config_toml"])
 
 
+def feature_cache_key(
+    metadata: dict[str, str], keys: pl.DataFrame, features_version: int
+) -> str:
+    """Hash the run metadata, the selected orbit keys and the feature version."""
+    header = json.dumps([metadata["config_toml"], metadata["git_hash"], features_version])
+    digest = blake2b(header.encode(), digest_size=8)
+    digest.update(keys.select(KEYS).unique().sort(KEYS).write_csv().encode())
+    return digest.hexdigest()
+
+
 def scan_points(run: str | Path) -> pl.LazyFrame:
     return pl.scan_parquet(str(run_dir(run) / "points" / "part-*.parquet"))
 
@@ -116,8 +128,8 @@ def series_array(windows: pl.DataFrame) -> np.ndarray:
 def block_id(config: dict, size: int) -> pl.Expr:
     """Spatial block of each pixel: size x size squares, numbered row by row.
 
-    Use it as a group for train/test splits, so neighbouring pixels (near-copies
-    of the same attractor) never end up on both sides.
+    Blocks keep most neighbours on the same side of a train/test split.
+    Neighbours on a block edge can land on both sides.
     """
     per_row = -(-config["grid"]["x"]["n"] // size)  # ceil(nx / size)
     return (pl.col("i") // size + per_row * (pl.col("j") // size)).alias("block")

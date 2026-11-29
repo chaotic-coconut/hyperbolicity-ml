@@ -20,6 +20,7 @@ WHY_NOT_PH = (
     "chaotic, pilot label only",
     "PH rule failed at H",
     "area drift",
+    "area check missing",
     "beta2 falling or missing",
     "PH",
     "hyperbolic",
@@ -98,6 +99,8 @@ def why_not_ph(horizon: int) -> pl.Expr:
         .then(pl.lit("PH rule failed at H"))
         .when(chaotic & area)
         .then(pl.lit("area drift"))
+        .when(chaotic & area.is_null() & beta.is_not_null())
+        .then(pl.lit("area check missing"))
         .when(chaotic & ~area & beta.fill_null(True))
         .then(pl.lit("beta2 falling or missing"))
         .when(regime == data.PSEUDOHYPERBOLIC)
@@ -171,6 +174,22 @@ def moving_mean(values: np.ndarray, length: int) -> np.ndarray:
         complete, (sums[length:] - sums[:-length]) / length, np.nan
     )
     return means
+
+
+def bin_envelope(
+    steps: np.ndarray, values: np.ndarray, width: int = 200
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return bin edges and finite extrema for each bin of steps."""
+    bins = (steps // width).astype(np.intp)
+    count = bins.max(initial=-1) + 1
+    edges = np.arange(count + 1) * width
+    lower, upper = np.full(count, np.inf), np.full(count, -np.inf)
+    finite = np.isfinite(values)
+    np.minimum.at(lower, bins[finite], values[finite])
+    np.maximum.at(upper, bins[finite], values[finite])
+    lower[lower == np.inf] = np.nan
+    upper[upper == -np.inf] = np.nan
+    return edges, lower, upper
 
 
 def log_positive(values: np.ndarray) -> np.ndarray:

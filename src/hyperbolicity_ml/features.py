@@ -19,6 +19,8 @@ import itertools
 import numpy as np
 import polars as pl
 
+FEATURES_VERSION = 1  # Raise it when a feature changes.
+
 MAX_LAG = 10  # autocorrelation for lags 1 to 10
 PATTERN_LENGTH = 4  # ordinal patterns of 4 values: 4! = 24 orderings
 GRID = 8  # the return-map histogram has 8 x 8 cells

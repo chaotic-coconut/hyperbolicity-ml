@@ -139,7 +139,7 @@ def _(colour_by, config, data, gx, gy, horizon, np, pl, point, points, statistic
         )
     _colours = pixels.select(_values.cast(pl.Float64)).to_series().to_numpy()
     # Grid rows are j and columns are i. NaN draws as grey.
-    grid = np.full((gy["n"], gx["n"]), 0.0 if _mode == "regime" else np.nan)
+    grid = np.full((gy["n"], gx["n"]), np.nan)
     grid[pixels["j"].to_numpy(), pixels["i"].to_numpy()] = np.where(
         np.isfinite(_colours), _colours, np.nan
     )
@@ -158,7 +158,10 @@ def _(
         _colours = (
             ["white", "#2ca02c", "#4fc3f7", "#ffd400", "#d62728"]
             if colour_by.value == "regime"
-            else ["white", "#2ca02c", "#f2ca19", "#e28632", "#9467bd", "#2679b2", "#d62728", "#212121"]
+            else [
+                "white", "#2ca02c", "#f2ca19", "#e28632", "#9467bd",
+                "#008176", "#2679b2", "#d62728", "#212121",
+            ]
         )
         _cmap = ListedColormap(_colours).with_extremes(bad=_grey)
         _vmin, _vmax = -0.5, len(colour_names) - 0.5
@@ -197,8 +200,9 @@ def _(
             Patch(facecolor=_cmap(k), edgecolor="black", label=name)
             for k, name in enumerate(colour_names)
         ]
-        if colour_by.value == "why not PH" and np.isnan(grid).any():
-            _handles.append(Patch(facecolor=_grey, edgecolor="black", label="no matching class"))
+        if np.isnan(grid).any():
+            _label = "not computed yet" if colour_by.value == "regime" else "no matching class"
+            _handles.append(Patch(facecolor=_grey, edgecolor="black", label=_label))
         _ax.legend(handles=_handles, loc="upper right")
     else:
         _fig.colorbar(chart_image, ax=_ax, label=colour_by.value)
@@ -318,7 +322,17 @@ def _(config, detail, mo, ph_settings, pick, point):
 
 
 @app.cell
-def _(config, detail, diagnostics, mo, ph_settings, plt):
+def _(detail, np):
+    unresolved_angles = set()
+    for _angle in ("beta1", "beta2"):
+        _minimum = detail[f"min_{_angle}"][0]
+        if _minimum is None or np.isnan(_minimum):
+            unresolved_angles.add(_angle)
+    return (unresolved_angles,)
+
+
+@app.cell
+def _(config, detail, diagnostics, mo, ph_settings, plt, unresolved_angles):
     _steps = diagnostics["checkpoint_steps"][0].to_numpy()
     mo.stop(_steps.size == 0, mo.md("No checkpoints for this orbit."))
     _fig, ((_le, _angles), (_gaps, _sv)) = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
@@ -334,8 +348,14 @@ def _(config, detail, diagnostics, mo, ph_settings, plt):
     _le2.set_ylabel("LE2", color="C2")
     _le.legend(handles=_lines)
 
-    for _angle in ("beta1", "beta2"):
-        _angles.plot(_steps, diagnostics[f"checkpoint_min_{_angle}"][0], ".-", label=_angle)
+    for _angle, _color in (("beta1", "C0"), ("beta2", "C1")):
+        _raw = _angle in unresolved_angles
+        _angles.plot(
+            _steps, diagnostics[f"checkpoint_min_{_angle}"][0],
+            ".--" if _raw else ".-",
+            color="grey" if _raw else _color,
+            label=f"{_angle} (raw, gap unresolved)" if _raw else _angle,
+        )
     _angles.axhline(config["labels"]["beta_min"], color="gray", ls="--", label="beta_min")
     _angles.set_yscale("log")
     _angles.set_ylabel("Minimum angle (rad)")
@@ -364,47 +384,117 @@ def _(config, detail, diagnostics, mo, ph_settings, plt):
 
 
 @app.cell
-def _(detail, diagnostics, mo, np, ph_settings, plt, point):
+def _(mo):
+    _zoom_label = "around the longest gap in the saved window"
+    window_view = mo.ui.dropdown(
+        [_zoom_label, "full window"],
+        value=_zoom_label,
+        label="window view",
+    )
+    window_half_width = mo.ui.number(
+        start=50, stop=5000, step=1, value=300, debounce=True, label="half-width (steps)"
+    )
+    mo.hstack([window_view, window_half_width], justify="start")
+    return window_half_width, window_view
+
+
+@app.cell
+def _(
+    detail, diagnostics, mo, np, ph_settings, plt, point,
+    unresolved_angles, window_half_width, window_view,
+):
     _area = diagnostics["area_increment"][0].to_numpy()
     mo.stop(_area.size == 0, mo.md("No window diagnostics for this orbit."))
     _steps = np.arange(_area.size)
     _length = ph_settings["sv_gap_product_steps"]
-    _fig, ((_distance, _angles), (_rate, _sv)) = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
-    for _slot, _fraction in enumerate(ph_settings["area_margins"]):
+    _margins = ph_settings["area_margins"]
+    _records = {}
+    for _slot in range(len(_margins)):
         _eps = detail[f"area_eps_{_slot}"][0]
         if _eps is not None:
-            _d, (_start, _end) = point.record_gap(_area, _eps)
-            (_line,) = _distance.plot(
-                _steps, _d, lw=0.5, alpha=0.55, label=f"slot {_slot}, fraction {_fraction:g}"
+            _records[_slot] = point.record_gap(_area, _eps)
+
+    _zoom = window_view.value == "around the longest gap in the saved window"
+    _deciding_slot = _margins.index(ph_settings["area_margin_decide"])
+    _deciding = _records.get(_deciding_slot)
+    _limits = None
+    if _zoom and _deciding is not None:
+        _start, _end = _deciding[1]
+        # The gap covers step indices start through end - 1.
+        _centre = (_start + _end - 1) / 2
+        _half_width = window_half_width.value or 300
+        _limits = (max(0, _centre - _half_width), min(_area.size, _centre + _half_width))
+
+    def _draw(ax, steps, values, *, color="C0", linestyle="-", label=None):
+        if _limits is None:
+            edges, lower, upper = point.bin_envelope(steps, values)
+            # Use both edges of each bin so its band stops at the next edge.
+            ax.fill_between(
+                np.repeat(edges, 2)[1:-1], np.repeat(lower, 2), np.repeat(upper, 2),
+                color=color, edgecolor=color, linestyle=linestyle, lw=0.5,
+                alpha=0.45, label=label,
             )
-            # Gap bounds count completed steps. The first step has index zero.
-            _distance.axvspan(
-                _start - 0.5, _end - 0.5, color=_line.get_color(), alpha=0.35, zorder=3
-            )
+        else:
+            shown = (steps >= _limits[0]) & (steps <= _limits[1])
+            ax.plot(steps[shown], values[shown], color=color, linestyle=linestyle, lw=0.8, label=label)
+
+    _fig, ((_distance, _angles), (_rate, _sv)) = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
+    for _slot, (_d, (_start, _end)) in _records.items():
+        _color = f"C{_slot % 10}"
+        _draw(
+            _distance, _steps, _d, color=_color,
+            label=f"slot {_slot}, fraction {_margins[_slot]:g}",
+        )
+        _distance.axvspan(
+            _start - 0.5, _end - 0.5, color=_color, alpha=0.35, zorder=3
+        )
     _distance.set_ylabel("D (log area from record)")
-    if _distance.lines:
+    if _records:
         _distance.legend()
 
-    for _angle in ("beta1", "beta2"):
+    for _angle, _color in (("beta1", "C0"), ("beta2", "C1")):
         _sine = diagnostics[f"sin_{_angle}"][0].to_numpy()
-        _angles.plot(_steps, np.where(_sine > 0, _sine, np.nan), label=f"sin {_angle}")
+        _raw = _angle in unresolved_angles
+        _draw(
+            _angles, _steps, np.where(_sine > 0, _sine, np.nan),
+            color="grey" if _raw else _color,
+            linestyle="--" if _raw else "-",
+            label=f"sin {_angle} (raw, gap unresolved)" if _raw else f"sin {_angle}",
+        )
     _angles.set_yscale("log")
     _angles.set_ylabel("Sine of angle")
     _angles.legend()
 
     if _length:
-        _rate.plot(_steps, point.moving_mean(_area, _length), label=f"{_length}-step mean")
+        _draw(_rate, _steps, point.moving_mean(_area, _length), label=f"{_length}-step mean")
     _rate.axhline(detail["le1"][0] + detail["le2"][0], color="gray", ls="--", label="LE1 + LE2")
     _rate.set_ylabel("Log-area growth per step")
     _rate.legend()
 
     _blocks = diagnostics["sv_gap_blocks"][0].to_numpy()
-    _centres = (np.arange(_blocks.size) + 0.5) * _length
-    _sv.plot(_centres, _blocks)
+    _edges = np.arange(_blocks.size + 1) * _length
+    if _limits is None:
+        _draw(_sv, _edges[:-1] + _length / 2, _blocks)
+    else:
+        # Draw each overlapping block over its span, even if its centre is outside the view.
+        _shown = np.flatnonzero((_edges[:-1] < _limits[1]) & (_edges[1:] > _limits[0]))
+        if _shown.size:
+            _sv.stairs(_blocks[_shown], _edges[_shown[0] : _shown[-1] + 2], baseline=None)
     _sv.set_ylabel("Singular-value gap per block")
     for _ax in (_rate, _sv):
         _ax.set_xlabel("Step index")
-    _fig.suptitle("Window diagnostics")
+    _distance.set_xlim(_limits if _limits is not None else (0, _area.size))
+    _saved_gap = _deciding[1][1] - _deciding[1][0] if _deciding is not None else None
+    _full_gap = detail[f"area_gap_final_{_deciding_slot}"][0]
+    _saved_label = "not run" if _saved_gap is None else f"{_saved_gap} steps"
+    _full_label = "not run" if _full_gap is None else f"{_full_gap} steps"
+    _title = (
+        "Window diagnostics\n"
+        f"Longest gap in deciding slot ({_saved_label} in saved window, {_full_label} in full run)"
+    )
+    if _zoom and _deciding is None:
+        _title += "\nNo record gap for the deciding slot. Showing the full window."
+    _fig.suptitle(_title)
     _fig.tight_layout()
     _fig
     return
@@ -423,7 +513,7 @@ def _(mo, orbit):
 
 
 @app.cell
-def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point):
+def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point, unresolved_angles):
     mo.stop(orbit.height == 0, mo.md("This orbit escapes; nothing to draw."))
     _z = orbit["series"][0].to_numpy()
     _indices = np.arange(max(0, _z.size - 2))
@@ -437,8 +527,11 @@ def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point):
             "local stretch": "stretch_u",
         }[_mode]
         _values = diagnostics[_signal][0].to_numpy()
+        _title = _mode
         if _signal.startswith("sin_"):
             _values = point.log_positive(_values)
+            if _signal.removeprefix("sin_") in unresolved_angles:
+                _title += " (raw, gap unresolved)"
         else:
             _values = point.moving_mean(_values, 30)
         # Point m uses three saved z values and belongs to the state after m + 3 steps.
@@ -447,7 +540,7 @@ def _(diagnostics, go, gx, gy, mo, np, orbit, orbit_colour, pick, point):
         _indices = _indices[:_values.size][_has_value]
         _marker.update(
             color=_values[_has_value], colorscale="Viridis", showscale=True,
-            colorbar={"title": _mode},
+            colorbar={"title": _title},
         )
     mo.stop(_indices.size == 0, mo.md("No points with this orbit colour."))
     fig3d = go.Figure(

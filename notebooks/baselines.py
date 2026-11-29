@@ -199,53 +199,60 @@ def _(mo, pl, sample_border, sample_matched, sample_random):
 
 @app.cell
 def _(
-    N_PER_CLASS,
-    SEED,
     data,
     features,
+    mo,
     pl,
     run,
     sample_matched,
     sample_random,
 ):
-    # Features of every window in the two samples, computed once and saved to a file (a "cache").
-    # Later runs read the file instead: a second instead of a minute.
-    # The file name records only the run, SEED and N_PER_CLASS. If you change how the samples
-    # are drawn, delete the file, or the old features are used and the joins below lose rows.
-    _path = (
-        data.data_root()
-        / "derived"
-        / f"{run}_features_seed{SEED}_n{N_PER_CLASS}.parquet"
-    )
+    # Cache one feature row for each orbit in either sample.
+    _keys = pl.concat(
+        [sample_random.select(data.KEYS), sample_matched.select(data.KEYS)]
+    ).unique()
+    _key = data.feature_cache_key(data.load_metadata(run), _keys, features.FEATURES_VERSION)
+    _path = data.data_root() / "derived" / f"{run}_features_{_key}.parquet"
     if _path.exists():
         feature_table = pl.read_parquet(_path)
     else:
-        # (i, j, attempt) of every orbit in either sample. Some orbits are in both samples;
-        # .unique() keeps one copy, so each window is processed once.
-        _keys = pl.concat(
-            [sample_random.select(data.KEYS), sample_matched.select(data.KEYS)]
-        ).unique()
         _windows = data.load_windows(run, _keys)  # one row per orbit, with its z series
         _ids = _windows.select(data.KEYS)  # 3 columns: i, j, attempt
+        mo.stop(
+            _ids.height != _keys.height or _ids.n_unique() != _keys.height,
+            mo.md(
+                f"Expected one window for each of {_keys.height} training orbits. "
+                f"Found {_ids.height} rows."
+            ),
+        )
         _values = features.compute(
             data.series_array(_windows)
         )  # 103 columns, same row order
         # Glue them side by side: row k of _ids and row k of _values belong to the same orbit.
         feature_table = pl.concat([_ids, _values], how="horizontal")
-        _path.parent.mkdir(
-            exist_ok=True
-        )  # create the "derived" folder if it isn't there
+        _path.parent.mkdir(parents=True, exist_ok=True)
         feature_table.write_parquet(_path)
     feature_table.shape  # (rows, columns)
     return (feature_table,)
 
 
 @app.cell
-def _(data, feature_table, sample_matched, sample_random):
-    # Attach the features to each sample: join(on=KEYS) matches rows with the same
-    # (i, j, attempt), so every orbit gets its own 103 features. Both should have 40000 rows.
+def _(data, feature_table, mo, sample_matched, sample_random):
+    # Each sampled orbit must get one feature row.
     random_set = sample_random.join(feature_table, on=data.KEYS)
     matched_set = sample_matched.join(feature_table, on=data.KEYS)
+    for _name, _sample, _joined in (
+        ("random", sample_random, random_set),
+        ("LE1-matched", sample_matched, matched_set),
+    ):
+        mo.stop(
+            _joined.height != _sample.height
+            or _joined.n_unique(subset=data.KEYS) != _sample.height,
+            mo.md(
+                f"Expected one row per orbit in the {_name} sample ({_sample.height} rows). "
+                f"The feature join returned {_joined.height} rows."
+            ),
+        )
     random_set.height, matched_set.height
     return matched_set, random_set
 
@@ -403,24 +410,37 @@ def _(SEED, config, data, labelled, pl):
 
 
 @app.cell
-def _(SEED, SQUARE, data, features, pl, run, sample_border):
-    _path = data.data_root() / "derived" / f"{run}_features_border{SQUARE}_seed{SEED}.parquet"
-    if _path.exists():
+def _(data, features, mo, pl, run, sample_border):
+    _keys = sample_border.select(data.KEYS)
+    _key = data.feature_cache_key(data.load_metadata(run), _keys, features.FEATURES_VERSION)
+    _path = data.data_root() / "derived" / f"{run}_features_border_{_key}.parquet"
+    _cached = _path.exists()
+    if _cached:
         border_features = pl.read_parquet(_path)
     else:
-        _windows = data.load_windows(run, sample_border.select(data.KEYS))  # one row per orbit, with its series
+        _windows = data.load_windows(run, _keys)
         _ids = _windows.select(data.KEYS)  # i, j, attempt
         _values = features.compute(data.series_array(_windows))  # 103 columns, same row order
         border_features = pl.concat([_ids, _values], how="horizontal")
-        border_features.write_parquet(_path)
     # Attach the features to the sample.
     border_set = sample_border.join(border_features, on=data.KEYS)
-    border_set.height  # should be 2 x 2259 = 4518
+    mo.stop(
+        border_set.height != sample_border.height
+        or border_set.n_unique(subset=data.KEYS) != sample_border.height,
+        mo.md(
+            f"Expected one row per orbit in the border sample ({sample_border.height} rows). "
+            f"The feature join returned {border_set.height} rows."
+        ),
+    )
+    if not _cached:
+        _path.parent.mkdir(parents=True, exist_ok=True)
+        border_features.write_parquet(_path)
+    border_set.height
     return (border_set,)
 
 
 @app.cell
-def _(data, features, np, pl):
+def _(data, features, mo, np, pl):
     # Test set: every chaotic and PH orbit of the twins run.
     test_run = "charts/cubic_b07"
     test_points = data.load_points(test_run).filter(
@@ -428,11 +448,14 @@ def _(data, features, np, pl):
     )
 
     # Features of each window twice: for z as it is, and mirrored (-z). Cached in their own file.
-    _path = data.data_root() / "derived" / f"{test_run}_features.parquet"
-    if _path.exists():
+    _keys = test_points.select(data.KEYS)
+    _key = data.feature_cache_key(data.load_metadata(test_run), _keys, features.FEATURES_VERSION)
+    _path = data.data_root() / "derived" / f"{test_run}_features_twins_{_key}.parquet"
+    _cached = _path.exists()
+    if _cached:
         test_features = pl.read_parquet(_path)
     else:
-        _windows = data.load_windows(test_run, test_points.select(data.KEYS))
+        _windows = data.load_windows(test_run, _keys)
         _z = data.series_array(_windows)
         # z_mean: the mean of the original window; its sign says which mirror half the orbit is on.
         _ids = _windows.select(data.KEYS).with_columns(pl.Series("z_mean", _z.mean(axis=1, dtype=np.float64)))
@@ -440,9 +463,22 @@ def _(data, features, np, pl):
             pl.concat([_ids.with_columns(pl.lit(False).alias("flipped")), features.compute(_z)], how="horizontal"),
             pl.concat([_ids.with_columns(pl.lit(True).alias("flipped")), features.compute(-_z)], how="horizontal"),
         ])
-        test_features.write_parquet(_path)
     # Two rows per orbit: flipped = False and flipped = True.
     test_set = test_points.join(test_features, on=data.KEYS)
+    _expected = 2 * test_points.height
+    mo.stop(
+        test_set.height != _expected
+        or test_set.schema["flipped"] != pl.Boolean
+        or test_set["flipped"].null_count() > 0
+        or test_set.n_unique(subset=[*data.KEYS, "flipped"]) != _expected,
+        mo.md(
+            f"Expected a flipped and an unflipped row for each twins orbit ({_expected} rows). "
+            f"The feature join returned {test_set.height} rows."
+        ),
+    )
+    if not _cached:
+        _path.parent.mkdir(parents=True, exist_ok=True)
+        test_features.write_parquet(_path)
 
     # How many orbits of each class sit on each mirror half.
     test_set.filter(~pl.col("flipped")).group_by(

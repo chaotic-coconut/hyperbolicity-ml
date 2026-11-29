@@ -12,10 +12,10 @@ def test_why_not_ph_classes():
     horizon = 10_000_000
     rows = pl.DataFrame(
         {
-            "regime": [0, 1, 2, 2, 2, 2, 2, 3, 4],
-            "n_steps": [100_000, 100_000, 100_000] + [horizon] * 6,
-            "area_drift": [None, None, None, None, True, False, False, False, None],
-            "beta2_unresolved": [None, None, None, None, True, True, None, False, None],
+            "regime": [0, 1, 2, 2, 2, 2, 2, 2, 3, 4],
+            "n_steps": [100_000, 100_000, 100_000] + [horizon] * 7,
+            "area_drift": [None, None, None, None, True, None, False, False, False, None],
+            "beta2_unresolved": [None, None, None, None, True, False, True, None, False, None],
         }
     )
     assert rows.select(point.why_not_ph(horizon)).to_series().to_list() == [
@@ -24,6 +24,7 @@ def test_why_not_ph_classes():
         "chaotic, pilot label only",
         "PH rule failed at H",
         "area drift",
+        "area check missing",
         "beta2 falling or missing",
         "beta2 falling or missing",
         "PH",
@@ -48,6 +49,17 @@ def test_moving_mean_needs_a_full_finite_window():
     np.testing.assert_array_equal(
         point.moving_mean(values, 2), [np.nan, 2, np.nan, np.nan, 8]
     )
+
+
+def test_bin_envelope_uses_step_positions_and_keeps_the_partial_bin():
+    steps = np.array([15, 195, 200, 215, 230, 615])
+    values = np.array([3.0, -2.0, -4.0, 7.0, np.nan, 4.0])
+
+    edges, lower, upper = point.bin_envelope(steps, values)
+
+    np.testing.assert_array_equal(edges, [0, 200, 400, 600, 800])
+    np.testing.assert_array_equal(lower, [-2, -4, np.nan, 4])
+    np.testing.assert_array_equal(upper, [3, 7, np.nan, 4])
 
 
 def test_known_point_matches_window_checkpoint():
