@@ -2,13 +2,18 @@
 
 A run is a directory under $HENON_DATA with config.toml, points/part-*.parquet
 (one row per orbit) and, if windows were on, windows/part-*.parquet (one row
-per successful orbit, with the z series). Every part carries the same
-key-value metadata: config_toml, git_hash, compiler, build_type,
-regime_names and status_names.
+per successful orbit, with the z series). Every part carries the run metadata.
+The keys are config_toml, git_hash, compiler, build_type, regime_names,
+status_names and ph_checks. Each part also has chunk_index and table_kind.
+
+Regime 3 (pseudohyperbolic) means that the PH rule and both uniformity
+checks passed. An orbit that passes the PH rule but fails a check, or
+has no check result, is regime 2.
 """
 
 import os
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -38,9 +43,9 @@ def run_dir(run: str | Path) -> Path:
 
 
 def list_runs() -> list[str]:
-    return sorted(
-        p.name for p in data_root().iterdir() if (p / "config.toml").is_file()
-    )
+    """Return run names such as "charts/quad_b07", sorted by name."""
+    root = data_root()
+    return sorted(str(p.parent.relative_to(root)) for p in root.rglob("config.toml"))
 
 
 def load_metadata(run: str | Path) -> dict[str, str]:
@@ -76,17 +81,27 @@ def scan_windows(run: str | Path) -> pl.LazyFrame:
     return pl.scan_parquet(str(run_dir(run) / "windows" / "part-*.parquet"))
 
 
-def load_windows(run: str | Path, keys: pl.DataFrame) -> pl.DataFrame:
-    """The windows of the orbits listed in keys (columns i, j, attempt).
+def iter_windows(run: str | Path, keys: pl.DataFrame) -> Iterator[pl.DataFrame]:
+    """Yield the windows of the orbits listed in keys (columns i, j, attempt).
 
-    One streaming pass over all parts, so memory holds only the selected rows,
-    never the whole windows table. Row order is not keys' order: join on KEYS.
+    Reads one part file at a time and keeps only the requested rows, so memory
+    holds one part (a few thousand windows, about 100 MB) plus what you keep.
+    Use this when you process windows part by part, e.g. to compute features.
     """
-    return (
-        scan_windows(run)
-        .join(keys.select(KEYS).unique().lazy(), on=KEYS, how="semi")
-        .collect(engine="streaming")
-    )
+    wanted = keys.select(KEYS).unique()
+    for path in sorted((run_dir(run) / "windows").glob("part-*.parquet")):
+        part = pl.read_parquet(path).join(wanted, on=KEYS, how="semi")
+        if part.height > 0:
+            yield part
+
+
+def load_windows(run: str | Path, keys: pl.DataFrame) -> pl.DataFrame:
+    """All windows of the orbits listed in keys, as one table.
+
+    Needs memory for all of them: about 16 kB per window of 4096 values.
+    Row order is not keys' order: join on KEYS.
+    """
+    return pl.concat(list(iter_windows(run, keys)))
 
 
 def series_array(windows: pl.DataFrame) -> np.ndarray:
