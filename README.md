@@ -26,7 +26,7 @@ Among chaotic orbits, only those that pass the PH rule and the area screen, with
 
 ## Setup
 
-Requires Python 3.14, [uv](https://docs.astral.sh/uv/) and runs from [henon_data](https://github.com/chaotic-coconut/henon_data). The baselines train on `charts/quad_b07` and test transfer on `charts/cubic_b07`, both generated with time-series windows enabled. henon_data is not public yet, so these runs cannot be regenerated from this repository alone.
+Requires Python 3.14, [uv](https://docs.astral.sh/uv/) and runs from [henon_data](https://github.com/chaotic-coconut/henon_data). The baselines train on `charts/quad_b07` and test transfer on `charts/cubic_b07`, both generated with time-series windows enabled.
 
 ```sh
 uv sync
